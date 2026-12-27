@@ -1310,7 +1310,7 @@ function UsersPanel({ users, onClose, onOpenPassword, onDelete }) {
               <span>永久删除</span>
             </div>
             <p className="confirm-prompt">确定删除账号「{pendingDelete.username}」吗？</p>
-            <p className="muted compact">该账号的历史记录与图片会一并删除，此操作无法撤销。</p>
+            <p className="confirm-note">该账号的历史记录与图片会一并删除，此操作无法撤销。</p>
             <div className="settings-actions confirm-actions">
               <button className="ghost" type="button" disabled={deleting} onClick={() => setPendingDelete(null)}>取消</button>
               <button className="primary danger-confirm" type="button" disabled={deleting} onClick={confirmDelete}>

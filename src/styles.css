@@ -625,6 +625,14 @@ button,
   line-height: 1.6;
 }
 
+/* 确认弹窗里 prompt 下方的小字说明：与上面的提示框保持间距，不要用负 margin。 */
+.confirm-note {
+  margin: 10px 0 0;
+  color: #64748b;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
 .confirm-actions {
   position: static;
   margin: 18px 0 0;
