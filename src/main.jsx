@@ -591,7 +591,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
       <section className="workspace">
         <form className="card composer" onSubmit={handleGenerate}>
           <div className="section-head">
-            <h2>生成设置</h2>
+            <h2>工作台</h2>
             <span>{form.generationType === 'image-to-image' ? '图生图' : '文生图'}</span>
           </div>
 
