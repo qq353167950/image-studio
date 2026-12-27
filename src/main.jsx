@@ -975,10 +975,11 @@ function ReferenceGrid({ images, token = '', onOpen, onRemove, readonly = false 
   return (
     <div className="reference-grid">
       {images.map((image, index) => (
-        <div className="reference-thumb" key={image.id || `${image.dataUrl}-${index}`}>
+        <div className={readonly ? 'reference-thumb readonly' : 'reference-thumb'} key={image.id || `${image.dataUrl}-${index}`}>
           <button type="button" onClick={() => onOpen(image)}>
             <JobImage imageUrl={image.dataUrl || image} token={token} alt={image.name || `参考图 ${index + 1}`} />
           </button>
+          {readonly ? <span className="reference-tag" aria-hidden="true">参考</span> : null}
           {!readonly ? <button className="reference-remove" type="button" aria-label="删除参考图" onClick={() => onRemove(image.id)}>×</button> : null}
         </div>
       ))}
@@ -1313,19 +1314,27 @@ function HistoryItem({ group, user, token, onOpen, onCopy, onDownload, downloadi
           <span className={`status ${lead.status}`}>{lead.status}</span>
         </div>
         {user.role === 'admin' && lead.username ? <p className="owner">账号：{lead.username}</p> : null}
-        {group.length > 1 ? (
-          <div className="history-batch-thumbs">
-            {completedJobs.map((job, index) => (
-              <button className="history-batch-thumb" key={job.id} type="button" onClick={(event) => {
-                event.stopPropagation();
-                onOpen(job);
-              }}>
-                <JobImage imageUrl={job.imageUrl} token={token} alt={`${job.prompt}（第 ${index + 1} 张）`} />
-              </button>
-            ))}
+        {completedJobs.length > 1 ? (
+          <div className="history-block history-block-output">
+            <p className="history-block-title"><span>生成结果</span><em>{completedJobs.length} 张</em></p>
+            <div className="history-batch-thumbs">
+              {completedJobs.map((job, index) => (
+                <button className="history-batch-thumb" key={job.id} type="button" onClick={(event) => {
+                  event.stopPropagation();
+                  onOpen(job);
+                }}>
+                  <JobImage imageUrl={job.imageUrl} token={token} alt={`${job.prompt}（第 ${index + 1} 张）`} />
+                </button>
+              ))}
+            </div>
           </div>
         ) : null}
-        {lead.inputImages?.length ? <ReferenceGrid images={lead.inputImages} token={token} readonly onOpen={(image) => onOpen({ imageUrl: image.dataUrl, prompt: image.name || '参考图', generationType: 'image-to-image', providerName: '参考图', referencePreview: true })} /> : null}
+        {lead.inputImages?.length ? (
+          <div className="history-block history-block-reference">
+            <p className="history-block-title"><span>参考图</span><em>{lead.inputImages.length} 张</em></p>
+            <ReferenceGrid images={lead.inputImages} token={token} readonly onOpen={(image) => onOpen({ imageUrl: image.dataUrl, prompt: image.name || '参考图', generationType: 'image-to-image', providerName: '参考图', referencePreview: true })} />
+          </div>
+        ) : null}
         {lead.imageUrl ? <ImageCaption job={lead} jobs={group} user={user} token={token} onCopy={onCopy} onDownload={onDownload} downloadingIds={downloadingIds} onDelete={() => onDelete(group)} showOwner={false} showDelete /> : null}
       </div>
     </article>

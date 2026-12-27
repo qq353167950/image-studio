@@ -983,6 +983,71 @@ button,
   object-fit: cover;
 }
 
+/* 历史记录里「生成结果」与「参考图」两块分区：让两类缩略图视觉上明显区分 */
+.history-block {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 18px;
+}
+
+.history-block-output {
+  border: 1px solid rgba(0, 113, 227, 0.16);
+  background: rgba(0, 113, 227, 0.045);
+}
+
+.history-block-reference {
+  border: 1px dashed rgba(148, 163, 184, 0.55);
+  background: rgba(248, 250, 252, 0.6);
+}
+
+.history-main .history-block-title,
+.history-block-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #475569;
+}
+
+.history-block-title em {
+  font-style: normal;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.history-block-reference .history-block-title {
+  color: #64748b;
+}
+
+/* 参考图缩略图上的「参考」角标 */
+.reference-thumb .reference-tag {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.68);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+}
+
+.reference-thumb.readonly > button:first-child {
+  border-radius: 14px;
+  box-shadow: none;
+}
+
+.reference-thumb.readonly img {
+  border-radius: 14px;
+}
+
 .users-table {
   display: grid;
   gap: 8px;
