@@ -15,7 +15,7 @@ npm run build
 ## 启动服务
 
 1. 将运行数据放到持久、可写目录，并设置 `DATA_DIR`。未设置时使用项目下的 `data/`。
-2. 新部署设置 `DEFAULT_ADMIN_PASSWORD`，要求 12～20 位，可使用英文字母、数字和常见符号。
+2. 新部署设置 `DEFAULT_ADMIN_PASSWORD`，要求 6～20 位，可使用英文字母、数字和常见符号。
 3. 安装依赖后执行 `npm start`，入口为 `server/index.js`。监听端口依次读取 `SERVER_PORT`、`PORT`，两者都未设置时使用 `3001`。默认绑定 `0.0.0.0`，可用 `BIND_HOST` 修改。
 4. 访问部署地址并使用 `admin` 登录。设置「默认模型配置」，填入与 `gpt-image-2.6` 兼容的 Base URL、API Key 和模型名。设置方法及请求字段见 [README](README.md)。
 5. 访问 `/api/health` 检查服务响应，再在界面确认登录，以及已配置入口的生图、预览和下载。生图请求可能产生上游费用。

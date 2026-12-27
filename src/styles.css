@@ -904,7 +904,7 @@ button,
 
 .users-row {
   display: grid;
-  grid-template-columns: minmax(100px, 1fr) 80px 110px;
+  grid-template-columns: minmax(86px, 1fr) minmax(140px, 1.2fr) 70px 96px;
   gap: 10px;
   align-items: center;
   padding: 12px 14px;
@@ -928,6 +928,45 @@ button,
 .users-name {
   color: #0f172a;
   font-weight: 700;
+}
+.users-password {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.users-password-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  color: #0f172a;
+  letter-spacing: 0.04em;
+}
+
+.users-password-toggle {
+  flex: none;
+  min-height: 26px;
+  padding: 0 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  color: #475569;
+  background: rgba(255, 255, 255, 0.86);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.users-password-toggle:hover:not(:disabled) {
+  color: var(--ink);
+  background: #fff;
+}
+
+.users-password-toggle:disabled {
+  cursor: not-allowed;
+  color: #cbd5e1;
 }
 
 @keyframes modal-pop {

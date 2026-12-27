@@ -4,7 +4,7 @@
 
 ## 本地开发
 
-建议使用 Node.js 22.12 或更高版本。首次启动前设置 12～20 位的 `DEFAULT_ADMIN_PASSWORD`，可使用英文字母、数字和常见符号。Windows PowerShell 示例如下。
+建议使用 Node.js 22.12 或更高版本。首次启动前设置 6～20 位的 `DEFAULT_ADMIN_PASSWORD`，可使用英文字母、数字和常见符号。Windows PowerShell 示例如下。
 
 ```powershell
 npm ci
@@ -33,7 +33,7 @@ GPT 可分别选择 1K、2K、4K，以及下列画幅。一次可生成 1～4 �
 
 1K、2K、4K 的目标长边分别为 1024、2048、3840 像素。GPT 的请求宽高会对齐至 16 像素，并按像素总量约束调整。例如 4K 横屏为 3840 × 2160，4K 方图为 2880 × 2880。
 
-图生图默认最多提交 16 张参考图。使用 Magius 时最多提交 4 张。每张参考图的 Data URL 默认不超过 140 万字符，图片总量默认不超过 8 MiB，JSON 请求体默认不超过 16 MiB。相应环境变量为 `MAX_INPUT_IMAGE_LENGTH`、`MAX_INPUT_IMAGES_TOTAL_BYTES` 和 `JSON_BODY_LIMIT`。前端会先压缩参考图。
+图生图最多提交 4 张参考图（所有模型一致）。每张参考图的 Data URL 默认不超过 140 万字符，图片总量默认不超过 8 MiB，JSON 请求体默认不超过 16 MiB。相应环境变量为 `MAX_INPUT_IMAGE_LENGTH`、`MAX_INPUT_IMAGES_TOTAL_BYTES` 和 `JSON_BODY_LIMIT`。前端会先压缩参考图。
 
 ## 模型配置
 

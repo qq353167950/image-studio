@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { startTunnel } from './tunnel.js';
 import { resolveImageSize, xaiImageSizeParams } from './image-size.js';
 import { hashPassword, verifyPassword } from './password.js';
+import { encryptPassword, decryptPassword } from './password-crypto.js';
 import { generateMagiusImage, isMagiusBaseUrl, magiusReferenceLimit } from './magius.js';
 import { assertPublicEndpoint, downloadRemoteImage } from './remote-image.js';
 import { decodeDataImage, detectImageType, readImage, removeUnusedImages, saveImage } from './image-storage.js';
@@ -29,6 +30,8 @@ const storePath = join(dataDir, 'store.json');
 const imageDir = join(dataDir, 'images');
 const modelConfigPath = join(__dirname, '..', 'config', 'models.json');
 const tokenSecret = loadTokenSecret();
+// 密码可逆存储（管理员可在用户管理里查看），密钥独立存放，不进仓库。
+const passwordKey = loadPasswordKey();
 const defaultAdminPassword = process.env.DEFAULT_ADMIN_PASSWORD || '';
 const maxRunningJobs = positiveInteger(process.env.MAX_RUNNING_JOBS, 2);
 const maxQueuedJobs = positiveInteger(process.env.MAX_QUEUED_JOBS, 64);
@@ -36,6 +39,8 @@ const upstreamTimeoutMs = positiveInteger(process.env.UPSTREAM_TIMEOUT_MS, 30000
 // Magius 独立超时：未单独配置时跟随全局超时，两者都未设置时默认 310s。
 const magiusTimeoutMs = positiveInteger(process.env.MAGIUS_TIMEOUT_MS, upstreamTimeoutMs || 310000);
 const maxInputImageLength = Number(process.env.MAX_INPUT_IMAGE_LENGTH || 1_400_000);
+// 参考图数量上限：图生图统一最多 4 张（与 Magius 限制一致）。
+const maxReferenceImageCount = 4;
 const maxInputImagesTotalBytes = Number(process.env.MAX_INPUT_IMAGES_TOTAL_BYTES || 8 * 1024 * 1024);
 const historyRetentionDays = Number(process.env.HISTORY_RETENTION_DAYS || 60);
 const historyRetentionMs = historyRetentionDays * 24 * 60 * 60 * 1000;
@@ -192,6 +197,7 @@ app.put('/api/me/password', requireAuth, (req, res) => {
   if (newPassword === currentPassword) return res.status(400).json({ error: '新密码不能和当前密码相同。' });
 
   req.user.passwordHash = hashPassword(newPassword);
+  req.user.passwordEnc = encryptPassword(newPassword, passwordKey);
   req.user.passwordUpdatedAt = new Date().toISOString();
   saveStore();
 
@@ -203,6 +209,8 @@ app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
   const users = store.users.map((user) => ({
     id: user.id,
     username: user.username,
+    // 仅管理员可读：解密后返回，用于用户管理里查看密码。
+    password: decryptPassword(user.passwordEnc, passwordKey),
     role: user.role,
     createdAt: user.createdAt || ''
   }));
@@ -552,7 +560,7 @@ function createJobBatch(user, payload) {
   if (magius && generationType === 'text-to-image' && ['responses', 'chat'].includes(method)) {
     return { error: 'Magius 文生图请选择自动或 Images 调用方式。' };
   }
-  const referenceLimit = magius ? magiusReferenceLimit : 16;
+  const referenceLimit = magius ? magiusReferenceLimit : maxReferenceImageCount;
   if (Array.isArray(payload.inputImages) && payload.inputImages.length > referenceLimit) {
     return { error: '最多上传 ' + referenceLimit + ' 张参考图。' };
   }
@@ -658,6 +666,18 @@ function loadTokenSecret() {
   return secret;
 }
 
+// 密码加密密钥：32 字节，存在 DATA_DIR，首次启动生成；不随仓库提交。
+function loadPasswordKey() {
+  mkdirSync(dataDir, { recursive: true });
+  const path = join(dataDir, 'password-key');
+  if (!existsSync(path)) {
+    writeFileSync(path, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
+  }
+  const raw = readFileSync(path, 'utf8').trim();
+  if (!/^[a-f0-9]{64}$/.test(raw)) throw new Error('密码密钥文件无效，请从备份恢复。');
+  return Buffer.from(raw, 'hex');
+}
+
 function loadStore() {
   mkdirSync(dataDir, { recursive: true });
   const existing = existsSync(storePath);
@@ -668,12 +688,13 @@ function loadStore() {
     const replaceDefault = user.username === 'admin' && user.password === 'admin123';
     if (replaceDefault) validateInitialPassword();
     user.passwordHash = hashPassword(replaceDefault ? defaultAdminPassword : user.password);
+    user.passwordEnc = encryptPassword(replaceDefault ? defaultAdminPassword : user.password, passwordKey);
     delete user.password;
     changed = true;
   }
   if (!current.users.some((user) => user.username === 'admin')) {
     validateInitialPassword();
-    current.users.push({ id: 'admin', username: 'admin', passwordHash: hashPassword(defaultAdminPassword), role: 'admin', createdAt: new Date().toISOString() });
+    current.users.push({ id: 'admin', username: 'admin', passwordHash: hashPassword(defaultAdminPassword), passwordEnc: encryptPassword(defaultAdminPassword, passwordKey), role: 'admin', createdAt: new Date().toISOString() });
     changed = true;
   }
   if (changed) writeStore(current);
@@ -681,8 +702,8 @@ function loadStore() {
 }
 
 function validateInitialPassword() {
-  if (validatePassword(defaultAdminPassword) || defaultAdminPassword.length < 12) {
-    throw new Error('首次启动或替换旧默认密码时，请设置 12～20 位的 DEFAULT_ADMIN_PASSWORD。');
+  if (validatePassword(defaultAdminPassword)) {
+    throw new Error('首次启动或替换旧默认密码时，请设置 6～20 位的 DEFAULT_ADMIN_PASSWORD。');
   }
 }
 
@@ -706,7 +727,7 @@ function publicProvider(provider, magius) {
     supportsResponses: !magius && Boolean(provider.supportsResponses),
     supportsChatCompletions: !magius && Boolean(provider.supportsChatCompletions),
     magius,
-    maxReferenceImages: magius ? magiusReferenceLimit : 16,
+    maxReferenceImages: magius ? magiusReferenceLimit : maxReferenceImageCount,
     defaultBaseUrl: provider.defaultBaseUrl,
     defaultGenerationModel: provider.defaultGenerationModel,
     defaultEditModel: provider.defaultEditModel,
@@ -752,7 +773,7 @@ function normalizeCredentials(payload) {
 
 function normalizeInputImages(inputImages, legacyInputImage, stored = false) {
   const source = Array.isArray(inputImages) ? inputImages : legacyInputImage ? [{ dataUrl: legacyInputImage }] : [];
-  return source.slice(0, 16).map((image, index) => {
+  return source.slice(0, maxReferenceImageCount).map((image, index) => {
     if (!image) return {};
     if (typeof image === 'string') return { id: 'reference-' + index, dataUrl: image, name: `参考图 ${index + 1}` };
     return {
@@ -782,12 +803,8 @@ function validateCredentials({ username, password }, { allowAdmin }) {
 }
 
 function validateAdminLoginPassword(password) {
-  if (!password) return '请输入密码。';
-  if (!/^[A-Za-z0-9!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?`~]+$/.test(password)) return '密码只能使用英文、数字和常见特殊符号。';
-  // 管理员密码创建时要求 12 位以上，登录校验保持同一口径。
-  if (password.length < 12) return '管理员密码最少 12 位。';
-  if (password.length > 20) return '密码最长 20 位。';
-  return '';
+  // 与普通账号同一口径：6~20 位，不再单独要求 12 位以上。
+  return validatePassword(password);
 }
 
 function validatePassword(password) {
@@ -803,6 +820,7 @@ function createUser(username, password) {
     id: randomUUID(),
     username,
     passwordHash: hashPassword(password),
+    passwordEnc: encryptPassword(password, passwordKey),
     role: username === 'admin' ? 'admin' : 'user',
     createdAt: new Date().toISOString(),
     settings: {}

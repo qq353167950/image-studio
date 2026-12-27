@@ -176,7 +176,9 @@ test('生图接口和存储集成验证', { timeout: 30000 }, async (t) => {
     await f.api('/api/admin/users', { token, expected: 403 });
     await f.api('/api/diagnostics/client', { method: 'POST', token, body: { event: 'test' }, expected: 403 });
     const users = await f.api('/api/admin/users', { token: admin.token });
-    assert.ok(users.users.every((user) => !('password' in user || 'passwordHash' in user)));
+    // 管理员视角：密码列可解密显示（仅管理员接口返回），但永远不返回哈希值。
+    assert.ok(users.users.every((user) => !('passwordHash' in user)));
+    assert.equal(users.users.find((user) => user.username === 'member')?.password, 'member-test');
     const { settings: masked } = await settings(credentials);
     assert.notEqual(masked.apiKey, credentials.apiKey);
     assert.notEqual(masked.grokApiKey, credentials.grokApiKey);

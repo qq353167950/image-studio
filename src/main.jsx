@@ -193,7 +193,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
   });
 
   const selectedProvider = models.find((model) => model.id === form.providerId);
-  const maxReferenceImages = selectedProvider?.maxReferenceImages ?? 16;
+  const maxReferenceImages = selectedProvider?.maxReferenceImages ?? 4;
   const previewBatch = currentBatch;
   const generating = submittingJob || Boolean(currentBatch?.some((job) => job.status === 'queued' || job.status === 'running'));
   const referenceSummary = form.inputImages.length
@@ -574,7 +574,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
             : <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openHistory)} onClick={() => runTopbarAction(openHistory)}>历史记录</button>}
           <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, () => openSettings('user'))} onClick={() => runTopbarAction(() => openSettings('user'))}>模型配置</button>
           {user.role === 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openUsersPanel)} onClick={() => runTopbarAction(openUsersPanel)}>用户管理</button> : null}
-          <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openPasswordSettings)} onClick={() => runTopbarAction(openPasswordSettings)}>修改密码</button>
+          {user.role !== 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openPasswordSettings)} onClick={() => runTopbarAction(openPasswordSettings)}>修改密码</button> : null}
           <button type="button" onClick={onLogout}>退出</button>
         </div>
       </header>
@@ -606,6 +606,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
         <UsersPanel
           users={adminUsers}
           onClose={() => setUsersOpen(false)}
+          onOpenPassword={openPasswordSettings}
         />
       ), document.body) : null}
 
@@ -1191,8 +1192,20 @@ function ConfirmDialog({ group, user, onCancel, onConfirm }) {
   );
 }
 
-function UsersPanel({ users, onClose }) {
+function UsersPanel({ users, onClose, onOpenPassword }) {
   const dialogRef = useDialog(true, onClose);
+  // 逐行记录哪些账号的密码正被显示（默认全部掩码）。
+  const [visibleIds, setVisibleIds] = useState(() => new Set());
+
+  function toggleVisible(id) {
+    setVisibleIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
   return (
     <div className="modal-backdrop" onClick={onClose} ref={dialogRef} role="dialog" aria-modal="true" aria-label="用户管理" tabIndex={-1}>
       <div className="settings-modal users-modal" onClick={(event) => event.stopPropagation()}>
@@ -1204,19 +1217,38 @@ function UsersPanel({ users, onClose }) {
           <div className="users-table">
             <div className="users-row users-head">
               <span>账号</span>
+              <span>密码</span>
               <span>角色</span>
               <span>注册时间</span>
             </div>
-            {users.map((item) => (
-              <div className="users-row" key={item.id}>
-                <span className="users-name">{item.username}</span>
-                <span>{item.role === 'admin' ? '管理员' : '用户'}</span>
-                <span className="users-date">{item.createdAt ? item.createdAt.slice(0, 10) : '—'}</span>
-              </div>
-            ))}
+            {users.map((item) => {
+              const revealed = visibleIds.has(item.id);
+              const shown = item.password ? (revealed ? item.password : '****') : '—';
+              return (
+                <div className="users-row" key={item.id}>
+                  <span className="users-name">{item.username}</span>
+                  <span className="users-password">
+                    <span className="users-password-value">{shown}</span>
+                    <button
+                      className="users-password-toggle"
+                      type="button"
+                      aria-label={revealed ? `隐藏 ${item.username} 的密码` : `显示 ${item.username} 的密码`}
+                      title={revealed ? '隐藏密码' : '显示密码'}
+                      disabled={!item.password}
+                      onClick={() => toggleVisible(item.id)}
+                    >
+                      {revealed ? '隐藏' : '显示'}
+                    </button>
+                  </span>
+                  <span>{item.role === 'admin' ? '管理员' : '用户'}</span>
+                  <span className="users-date">{item.createdAt ? item.createdAt.slice(0, 10) : '—'}</span>
+                </div>
+              );
+            })}
             {!users.length ? <p className="muted">暂无注册账号</p> : null}
           </div>
           <div className="settings-actions">
+            {onOpenPassword ? <button className="ghost" type="button" onClick={onOpenPassword}>修改密码</button> : null}
             <button className="ghost" type="button" onClick={onClose}>关闭</button>
           </div>
         </div>
@@ -1595,7 +1627,7 @@ function validateGenerateForm(form, models) {
   const imageCount = Number(form.imageCount);
   if (!Number.isInteger(imageCount) || imageCount < 1 || imageCount > 4) return '生成数量只能选择 1 到 4 张。';
   const totalBytes = form.inputImages.reduce((total, image) => total + Number(image.bytes || dataUrlToBytes(image.dataUrl)), 0);
-  const maxReferenceImages = selected.maxReferenceImages ?? 16;
+  const maxReferenceImages = selected.maxReferenceImages ?? 4;
   if (form.inputImages.length > maxReferenceImages) return `最多上传 ${maxReferenceImages} 张参考图。`;
   if (totalBytes > maxReferenceTotalBytes) return `参考图总大小最多 ${formatBytes(maxReferenceTotalBytes)}。`;
   if (form.inputImages.some((image) => String(image.dataUrl || '').length > maxReferenceImageLength)) {
