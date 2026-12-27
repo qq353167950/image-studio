@@ -40,8 +40,13 @@ const maxReferenceTotalBytes = 8 * 1024 * 1024;
 const maxReferenceImageLength = 1_400_000;
 
 // 弹窗可访问性：Esc 关闭 + 打开时把焦点移入容器，关闭后归还。
+// onClose 存入 ref：调用方通常传入内联箭头函数，若放进依赖数组，父组件每次重渲染
+// （例如输入框 onChange 触发状态更新）都会重跑 effect，清理阶段把焦点还给打开前的元素、
+// 再重新聚焦弹窗容器，导致输入一个字符就失去焦点。
 function useDialog(open, onClose) {
   const ref = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     if (!open) return undefined;
     const previous = document.activeElement;
@@ -49,7 +54,7 @@ function useDialog(open, onClose) {
     function onKeyDown(event) {
       if (event.key === 'Escape') {
         event.stopPropagation();
-        onClose();
+        onCloseRef.current?.();
       }
     }
     document.addEventListener('keydown', onKeyDown);
@@ -57,7 +62,7 @@ function useDialog(open, onClose) {
       document.removeEventListener('keydown', onKeyDown);
       previous?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
   return ref;
 }
 
