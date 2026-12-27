@@ -1,146 +1,75 @@
 # Image Studio
 
-一个支持账号、异步任务、历史记录和多模型适配的图片生成 Web 项目，包含 React 前端、Express 后端、Vite 反向代理和本地模拟生图接口。
+支持文生图、图生图、批量生成、历史记录和下载的 Web 应用。前端使用 React 和 Vite，后端使用 Express。普通账号只能访问自己的图片和任务，管理员可查看全站历史。
 
-## 功能
+## 本地开发
 
-- 支持 GPT 和 Grok 两个模型入口，顶部使用单选按钮切换
-- GPT 接口配置参考 `codegrazier/cpa-image`：只需要填写 Base URL、API Key 和模型名
-- GPT 支持 Images、Responses、Chat 三种文生图调用方式，以及 Edits 图生图调用方式
-- 分辨率最高支持到 2K，并在界面中标注常用名称
-- 文生图和图生图由用户显式选择，选择图生图后才显示上传入口
-- 图生图参考图会在浏览器内压缩到最长边 1536 像素，并尽量控制在约 1.8 MB 内
-- 支持用户注册和登录，注册账号不能为 `admin`
-- 管理员可查看所有账号历史记录，普通账号只查看自己的记录
-- 图片生成采用异步任务，关闭页面后重新进入可恢复任务状态
-- 生成过程中展示进度条和阶段说明
-- 生成完成后提供预览区、历史记录、复制提示词、下载图片、点击放大预览
-- 前端通过 `/api` 反向代理访问后端
+建议使用 Node.js 22.12 或更高版本。首次启动前设置 12～20 位的 `DEFAULT_ADMIN_PASSWORD`，可使用英文字母、数字和常见符号。Windows PowerShell 示例如下。
 
-## 开发
-
-```bash
-# 安装依赖
-npm install
-
-# 启动前端和后端
+```powershell
+npm ci
+$env:DEFAULT_ADMIN_PASSWORD = '请改为符合要求的实际密码'
+$env:SKIP_TUNNEL = '1'
 npm run dev
 ```
 
-前端默认运行在 `5173` 端口，后端默认运行在 `3001` 端口。
+用 `admin` 和已设置的密码登录。开发页面默认端口为 `5173`，Vite 将 `/api` 转发至默认端口 `3001`。运行 `npm test` 执行本地测试。使用 `npm run build` 构建前端后，`npm start` 可同时提供页面和 API。
+
+## 生成尺寸
+
+GPT 可分别选择 1K、2K、4K，以及下列画幅。一次可生成 1～4 张。
+
+| 比例 | 用途 |
+| --- | --- |
+| 1:1 | 方图，适合头像和通用正方形 |
+| 16:9 | 横屏，适合桌面壁纸和视频封面 |
+| 9:16 | 竖屏，适合手机壁纸和短视频 |
+| 4:3 | 横图，适合经典画幅和插画 |
+| 3:4 | 竖图，适合小红书和人像海报 |
+| 3:2 | 横图，适合摄影宽幅 |
+| 2:3 | 竖图，适合角色立绘和书封 |
+| 21:9 | 超宽屏，适合电影宽银幕 |
+| 自定义 | 图生图时跟随第一张参考图的宽高比，支持 1:3 到 3:1 |
+
+1K、2K、4K 的目标长边分别为 1024、2048、3840 像素。GPT 的请求宽高会对齐至 16 像素，并按像素总量约束调整。例如 4K 横屏为 3840 × 2160，4K 方图为 2880 × 2880。
+
+图生图默认最多提交 16 张参考图。使用 Magius 时最多提交 4 张。每张参考图的 Data URL 默认不超过 140 万字符，图片总量默认不超过 8 MiB，JSON 请求体默认不超过 16 MiB。相应环境变量为 `MAX_INPUT_IMAGE_LENGTH`、`MAX_INPUT_IMAGES_TOTAL_BYTES` 和 `JSON_BODY_LIMIT`。前端会先压缩参考图。
 
 ## 模型配置
 
-模型入口基础定义在 `config/models.json`，用户登录后可点击右上角「接口配置」按钮，在弹窗中填写自己的 URL、Key 和 Model。
+登录后打开「模型配置」，填写上游 Base URL、API Key 和模型名。地址可以填到 `/v1`，后端按所选方式拼接接口。点击获取模型可通过配置的 URL 和密钥读取 `/v1/models`。个人配置优先，其次是管理员保存的默认配置、环境变量和 `config/models.json` 中的默认值。个人换用其他 Base URL 时，需要填写该上游自己的密钥。
 
-配置优先级：
+| 入口 | 请求路径 | 请求中的尺寸字段 |
+| --- | --- | --- |
+| GPT Images 文生图 | `/v1/images/generations` | `size` |
+| GPT Edits 图生图 | `/v1/images/edits` | `size`，参考图使用 multipart 字段 `image[]` |
+| GPT Responses 生图 | `/v1/responses` | `image_generation` 工具的 `model` 和 `size` |
+| GPT Chat 生图 | `/v1/chat/completions` | `image_generation` 工具的 `model` 和 `size` |
 
-- 用户自己的接口配置
-- 管理员通过环境变量配置的默认值
-- 两者都缺失时，生成任务会提示用户自行配置或通知管理员
+GPT Images 和 Edits 默认使用用户提供的兼容模型名 `gpt-image-2.6`。请配置支持该模型名和目标尺寸的上游。直连 OpenAI 时，请使用该账号可用的图片模型名，并核对服务支持的尺寸。Responses 和 Chat 需要另外配置可以调用生图工具的文本模型，并使用 Images 模型配置作为工具的图片模型。Chat 需要兼容服务支持该工具。自动模式依次检查已配置的 Images、Responses、Chat 模型，最后使用默认 Images 模型。缺失密钥时会提示配置，上游拒绝尺寸时会显示错误。生产使用前请在自己的上游验证模型及尺寸。
 
-接口配置弹窗支持一键获取模型列表，填写 URL 和 Key 后点击「获取 GPT 模型」或「获取 Grok 模型」即可拉取 `/v1/models`。
+### Magius GPT-Image-2.6
 
-GPT 调用方式参考 `codegrazier/cpa-image` 的 endpoint 规范化策略：如果填写的是 `https://example.com/v1`，后端会自动拼接到对应路由。
+在 GPT 配置中填写 [Magius 文档](https://img.magius-wing.me/api-docs.md) 所列的 Base URL 和密钥。Base URL 可填写 `https://img.magius-wing.me/v1`，Images 和 Edits 模型填 `gpt-image-2.6`。
 
-GPT 支持以下官方或 OpenAI 兼容路由：
+- 文生图选择「自动」或「Images」。后端每张图片提交一次 `POST /v1/images/tasks`，约每 3 秒查询一次任务状态。任务成功后下载图片并保存到历史记录。提交结果不明或轮询超时时，先确认上游任务状态，再决定是否重新提交。
+- 图生图向 `POST /v1/images/edits` 上传本地参考图，最多 4 张，文件使用 multipart 的 `image` 字段。选择「自定义（跟随原图比例）」时发送 `size=auto`。该同步接口最多等待 88 秒。
+- 预设画幅按 1K、2K、4K 档位请求不同的像素尺寸。Magius 文档说明自定义尺寸可能映射到上游原生画幅，实际像素可能低于所选档位。跟随原图时，由上游决定输出比例和分辨率。
+- Magius 单账号最多同时处理 4 个任务，包含网页和 API 任务。项目默认并发为 2。提高项目并发前应考虑上游账号的其他用量。
 
-- 文生图：`POST /v1/images/generations`，JSON 请求体
-- 图生图：`POST /v1/images/edits`，multipart form-data，请求字段使用 `image[]`
-- Responses 生图：`POST /v1/responses`，使用 `image_generation` tool
-- Chat 生图：`POST /v1/chat/completions`，使用 `image_generation` tool
-- 自动模式：优先使用 Images 模型，其次 Responses 模型，最后 Chat 模型
+管理员可在界面配置 GPT 默认模型，也可设置下列环境变量。旧 Grok 配置和历史保留，工作台和配置页隐藏了 Grok 入口。
 
-Grok 使用 xAI 官方 Images API：
+| 用途 | GPT |
+| --- | --- |
+| 接口地址 | `DEFAULT_GPT_BASE_URL` |
+| 接口密钥 | `DEFAULT_GPT_API_KEY` 或 `GPT_IMAGE_API_KEY` |
+| 图片模型 | `DEFAULT_GPT_IMAGE_MODEL`、`DEFAULT_GPT_EDIT_MODEL` |
+| 文本模型 | `DEFAULT_GPT_RESPONSES_MODEL`、`DEFAULT_GPT_CHAT_MODEL` |
 
-- 文生图：`POST https://api.x.ai/v1/images/generations`，JSON 请求体
-- 当前配置按官方文档只启用文生图
+## 任务与数据
 
-新增 OpenAI 兼容模型入口时添加一条基础配置即可：
+任务由后端处理，关闭页面后可重新查看。默认同时运行 2 个任务，最多额外排队 64 个任务，普通上游请求默认超时为 300 秒，Magius 异步轮询默认最多等待 310 秒。相应环境变量为 `MAX_RUNNING_JOBS`、`MAX_QUEUED_JOBS` 和 `UPSTREAM_TIMEOUT_MS`。服务重启后恢复排队任务，重启时正在运行的任务会标记为中断，以避免重复提交。
 
-```json
-{
-  "id": "custom-openai-image",
-  "name": "Custom OpenAI Image",
-  "provider": "openai",
-  "modeLabel": "自定义模型",
-  "defaultBaseUrl": "https://example.com/v1",
-  "defaultGenerationModel": "gpt-image-2",
-  "defaultEditModel": "gpt-image-2",
-  "defaultResponsesModel": "gpt-5.4-mini",
-  "defaultChatModel": "gpt-5.4-mini",
-  "apiKeyEnv": "CUSTOM_IMAGE_API_KEY",
-  "supportsTextToImage": true,
-  "supportsImageToImage": true,
-  "supportsResponses": true,
-  "supportsChatCompletions": true,
-  "responseFormat": "b64_json"
-}
-```
+运行目录默认为 `data/`，可用 `DATA_DIR` 设置独立的可写目录。账号、设置和任务保存在 `store.json`，新图片与参考图放在 `images/`，默认登录签名密钥保存在 `token-secret`。新生成的 Base64 图片或上游图片链接会在任务成功前保存。旧记录仍可读取已保存的 Base64 图片和可访问的上游链接。记录默认保留 60 天，可用 `HISTORY_RETENTION_DAYS` 调整。
 
-字段说明：
-
-- `defaultBaseUrl`：默认接口地址，可填到 `/v1` 或具体路由，后端会规范化到需要的路由
-- `apiKeyEnv`：后端读取的环境变量名
-- `defaultGenerationModel`：Images 文生图默认模型
-- `defaultEditModel`：Edits 图生图默认模型
-- `defaultResponsesModel`：Responses 生图默认模型
-- `defaultChatModel`：Chat 生图默认模型
-- `supportsImageToImage`：是否在前端允许图生图
-- `extraPayload`：可选，追加到请求体里的固定参数
-
-未配置对应密钥时，后端自动使用本地 SVG 模拟生成。
-
-```bash
-# GPT Image 2 接口密钥，对应 config/models.json 中的 apiKeyEnv
-export GPT_IMAGE_API_KEY="<GPT_IMAGE_API_KEY>"
-
-# xAI Grok 图片接口密钥
-export XAI_API_KEY="<XAI_API_KEY>"
-```
-
-真实接口返回图片 URL 或 `b64_json` 均可，后端会统一返回给前端展示。
-
-## 上传限制
-
-前端会把图生图参考图压缩到约 1 MB 以内，超过目标体积时会继续降低质量并缩小尺寸。后端默认请求体限制为 `12mb`，图生图参考图默认最大字符串长度为 `1400000`。可通过环境变量调整：
-
-```bash
-# 调整 JSON 请求体限制
-export JSON_BODY_LIMIT="16mb"
-
-# 调整参考图最大 data URL 字符串长度，默认约 1 MB 图片体积
-export MAX_INPUT_IMAGE_LENGTH="1400000"
-```
-
-## 管理员默认配置
-
-```bash
-# GPT 默认配置
-export DEFAULT_GPT_BASE_URL="https://api.openai.com/v1"
-export DEFAULT_GPT_API_KEY="<GPT_IMAGE_API_KEY>"
-export DEFAULT_GPT_IMAGE_MODEL="gpt-image-2"
-export DEFAULT_GPT_EDIT_MODEL="gpt-image-2"
-export DEFAULT_GPT_RESPONSES_MODEL="gpt-5.4-mini"
-export DEFAULT_GPT_CHAT_MODEL="gpt-5.4-mini"
-
-# Grok 默认配置
-export DEFAULT_GROK_BASE_URL="https://api.x.ai/v1"
-export DEFAULT_GROK_API_KEY="<XAI_API_KEY>"
-export DEFAULT_GROK_IMAGE_MODEL="grok-imagine-image-quality"
-```
-
-## 数据
-
-账号和生成任务持久化在 `data/store.json`。开发模式重启服务后，运行中的任务会自动恢复并继续完成。
-
-## 账号规则
-
-- 普通用户从注册入口创建账号
-- 默认管理员账号为 `admin`，默认密码为 `admin123`，可通过 `DEFAULT_ADMIN_PASSWORD` 环境变量覆盖
-- 账号区分大小写，只能使用英文字母
-- 账号最少 5 位，最长 15 位
-- 密码区分大小写，支持英文、数字和常见特殊符号
-- 密码最少 6 位，最长 20 位
-- 输入中的空格会被自动忽略
-- 注册账号不能为 `admin`
+升级前停止服务，并备份整个运行目录及外部配置的密钥。首次启动新版时会迁移旧密码。旧管理员仍使用出厂默认密码时，先设置新的 `DEFAULT_ADMIN_PASSWORD`。详见 [部署指南](DEPLOY.md)。

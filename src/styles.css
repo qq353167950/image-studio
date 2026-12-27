@@ -281,7 +281,6 @@ button,
   padding: 22px;
 }
 
-.provider-tabs,
 .segmented {
   display: grid;
   gap: 8px;
@@ -292,10 +291,6 @@ button,
   box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
-.provider-tabs {
-  grid-template-columns: repeat(2, 1fr);
-}
-
 .segmented {
   grid-template-columns: repeat(2, 1fr);
 }
@@ -304,14 +299,12 @@ button,
   grid-template-columns: repeat(4, 1fr);
 }
 
-.provider-tabs button,
 .segmented button {
   min-height: 44px;
   color: #475569;
   background: transparent;
 }
 
-.provider-tabs button.active,
 .segmented button.active {
   color: #fff;
   background: linear-gradient(180deg, #1f2937, #111827);
@@ -346,6 +339,17 @@ button,
   background: #eff6ff;
   font-size: 12px;
   font-weight: 800;
+}
+
+.generation-size-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.generation-size-grid .field,
+.generation-size-grid select {
+  min-width: 0;
 }
 
 .form-grid {
@@ -618,10 +622,6 @@ button,
   background: #be123c;
 }
 
-.settings-tabs {
-  margin-bottom: 4px;
-}
-
 .muted.compact {
   margin: -6px 0 2px;
   font-size: 13px;
@@ -884,21 +884,6 @@ button,
   object-fit: cover;
 }
 
-.users-toolbar {
-  display: flex;
-  justify-content: flex-end;
-  margin-bottom: 2px;
-}
-
-.users-toolbar button {
-  min-height: 40px;
-  padding: 0 16px;
-  color: #0f172a;
-  background: rgba(241, 245, 249, 0.8);
-  box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.16);
-  font-size: 13px;
-}
-
 .users-table {
   display: grid;
   gap: 8px;
@@ -908,10 +893,9 @@ button,
 
 .users-row {
   display: grid;
-  grid-template-columns: minmax(100px, 1fr) minmax(140px, 1.2fr) 80px 110px;
+  grid-template-columns: minmax(100px, 1fr) 80px 110px;
   gap: 10px;
   align-items: center;
-  min-width: 620px;
   padding: 12px 14px;
   border: 1px solid rgba(226, 232, 240, 0.74);
   border-radius: 18px;
@@ -933,12 +917,6 @@ button,
 .users-name {
   color: #0f172a;
   font-weight: 700;
-}
-
-.users-password {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  letter-spacing: 0.4px;
-  word-break: break-all;
 }
 
 @keyframes modal-pop {
@@ -1588,7 +1566,6 @@ button:active {
   box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.13);
 }
 
-.provider-tabs,
 .segmented {
   border: 0;
   border-radius: 17px;
@@ -1596,13 +1573,11 @@ button:active {
   box-shadow: inset 0 1px 3px rgba(31, 41, 55, 0.07), inset 0 0 0 1px rgba(255, 255, 255, 0.52);
 }
 
-.provider-tabs button,
 .segmented button {
   border-radius: 12px;
   color: #636366;
 }
 
-.provider-tabs button.active,
 .segmented button.active {
   color: var(--ink);
   background: rgba(255, 255, 255, 0.9);
@@ -1762,7 +1737,6 @@ select:focus {
 .actions button,
 .actions a,
 .pagination button,
-.users-toolbar button,
 .model-fetch,
 .secret-input button {
   border-radius: 999px;
@@ -1774,7 +1748,6 @@ select:focus {
 .actions button:hover,
 .actions a:hover,
 .pagination button:hover,
-.users-toolbar button:hover,
 .model-fetch:hover,
 .secret-input button:hover {
   background: rgba(255, 255, 255, 0.9);
@@ -2111,7 +2084,6 @@ button:disabled .mini-spinner {
     max-width: 100%;
   }
 
-  .provider-tabs,
   .segmented {
     width: 100%;
     max-width: 100%;
@@ -2122,7 +2094,6 @@ button:disabled .mini-spinner {
     grid-template-columns: 1fr 1fr;
   }
 
-  .provider-tabs button,
   .segmented button {
     min-width: 0;
   }
@@ -2220,7 +2191,6 @@ button:disabled .mini-spinner {
     grid-template-columns: repeat(2, 1fr);
   }
 
-  .provider-tabs button,
   .segmented button {
     min-height: 42px;
   }

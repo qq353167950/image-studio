@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
+import { GenerationSizePicker, sizeForProvider, validateGenerationSize } from './generation-size.jsx';
 
 if (typeof document !== 'undefined' && !document.getElementById('mobile-layout-runtime')) {
   const style = document.createElement('style');
@@ -33,47 +34,130 @@ if (typeof document !== 'undefined' && !document.getElementById('mobile-layout-r
   document.head.appendChild(style);
 }
 
-const sizeOptions = [
-  { value: 'auto', label: '自动' },
-  { value: '1024x1024', label: '1024x1024（1K 方图）' },
-  { value: '1536x1024', label: '1536x1024（横图）' },
-  { value: '1024x1536', label: '1024x1536（竖图）' },
-  { value: '2048x2048', label: '2048x2048（2K 方图）' },
-  { value: '2048x1152', label: '2048x1152（2K 横图）' },
-  { value: '1152x2048', label: '1152x2048（2K 竖图）' }
-];
 const methods = [
   { value: 'auto', label: '自动' },
   { value: 'generations', label: 'Images' },
   { value: 'responses', label: 'Responses' },
   { value: 'chat', label: 'Chat' }
 ];
-const maxReferenceImages = 16;
 const maxReferenceTotalBytes = 8 * 1024 * 1024;
 
 function App() {
   const [token, setToken] = useState(() => localStorage.getItem('image-studio-token') || '');
   const [user, setUser] = useState(null);
+  const [authMode, setAuthMode] = useState('login');
+  const [loginForm, setLoginForm] = useState({ username: '', password: '' });
+  const [authError, setAuthError] = useState('');
+  const [authPending, setAuthPending] = useState(false);
+  const activeTokenRef = useRef(token);
+
+  useEffect(() => {
+    if (!token) return;
+
+    let cancelled = false;
+    api('/api/me', { token })
+      .then((data) => { if (!cancelled && activeTokenRef.current === token) setUser(data.user); })
+      .catch(() => { if (!cancelled && activeTokenRef.current === token) handleLogout(); });
+    return () => { cancelled = true; };
+  }, [token]);
+
+  function handleLogout() {
+    activeTokenRef.current = '';
+    localStorage.removeItem('image-studio-token');
+    setToken('');
+    setUser(null);
+    setAuthMode('login');
+    setLoginForm({ username: '', password: '' });
+    setAuthError('');
+  }
+
+  async function handleLogin(event) {
+    event.preventDefault();
+    if (authPending) return;
+    setAuthError('');
+
+    const credentials = sanitizeAuthForm(loginForm);
+    const validationError = validateAuthForm(credentials, { allowAdmin: authMode === 'login' });
+    if (validationError) {
+      setAuthError(validationError);
+      return;
+    }
+
+    setAuthPending(true);
+    try {
+      const data = await api(authMode === 'login' ? '/api/auth/login' : '/api/auth/register', {
+        method: 'POST',
+        body: credentials
+      });
+      updateSessionToken(data.token);
+      setUser(data.user);
+      setLoginForm({ username: '', password: '' });
+    } catch (error) {
+      setAuthError(error.message);
+    } finally {
+      setAuthPending(false);
+    }
+  }
+
+  function updateSessionToken(nextToken, previousToken) {
+    if (previousToken && activeTokenRef.current !== previousToken) return;
+    activeTokenRef.current = nextToken;
+    localStorage.setItem('image-studio-token', nextToken);
+    setToken(nextToken);
+  }
+
+  if (!user) {
+    return (
+      <main className="login-page">
+        <section className="login-card">
+          <div>
+            <p className="kicker">AI Image Platform</p>
+            <h1>{authMode === 'login' ? '登录' : '注册'}</h1>
+            <p className="muted">账号 5-15 位，只能使用英文字母；密码 6-20 位，支持英文、数字和常见特殊符号。</p>
+          </div>
+          <form className="login-form" onSubmit={handleLogin}>
+            <label>
+              <span>账号</span>
+              <input value={loginForm.username} maxLength="15" onChange={(event) => setLoginForm({ ...loginForm, username: sanitizeUsername(event.target.value) })} />
+            </label>
+            <label>
+              <span>密码</span>
+              <input type="password" value={loginForm.password} maxLength="20" onChange={(event) => setLoginForm({ ...loginForm, password: sanitizePassword(event.target.value) })} />
+            </label>
+            <button type="submit" disabled={authPending}>{authMode === 'login' ? '进入工作台' : '注册并进入'}</button>
+          </form>
+          <button className="auth-switch" type="button" disabled={authPending} onClick={() => {
+            setAuthMode(authMode === 'login' ? 'register' : 'login');
+            setAuthError('');
+            setLoginForm((current) => ({ ...current, password: '' }));
+          }}>
+            {authMode === 'login' ? '没有账号，去注册' : '已有账号，去登录'}
+          </button>
+          {authError ? <p className="toast" role="alert">{authError}</p> : null}
+        </section>
+      </main>
+    );
+  }
+
+  return <Workspace key={user.id} user={user} token={token} onLogout={handleLogout} onTokenChange={updateSessionToken} />;
+}
+
+function Workspace({ user, token, onLogout, onTokenChange }) {
   const [models, setModels] = useState([]);
   const [view, setView] = useState('studio');
   const [currentBatch, setCurrentBatch] = useState(null);
   const [submittingJob, setSubmittingJob] = useState(false);
   const [lightboxJob, setLightboxJob] = useState(null);
   const [toast, setToast] = useState('');
-  const [referenceInfo, setReferenceInfo] = useState('');
-  const [authMode, setAuthMode] = useState('login');
-  const [settings, setSettings] = useState(defaultSettings());
+  const [settings, setSettings] = useState(gptSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState('gpt');
+  const settingsRequestRef = useRef(0);
   const [settingsMode, setSettingsMode] = useState('user');
-  const [providerMethods, setProviderMethods] = useState({ gpt: 'generations', grok: 'generations' });
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [passwordForm, setPasswordForm] = useState({ currentPassword: '', newPassword: '' });
   const [usersOpen, setUsersOpen] = useState(false);
   const [adminUsers, setAdminUsers] = useState([]);
-  const [showAllPasswords, setShowAllPasswords] = useState(false);
-  const [availableModels, setAvailableModels] = useState({ gpt: [], grok: [] });
-  const [loginForm, setLoginForm] = useState({ username: '', password: '' });
+  const [availableModels, setAvailableModels] = useState([]);
   const [downloadingIds, setDownloadingIds] = useState([]);
   const touchActivationAtRef = useRef(0);
   const [form, setForm] = useState({
@@ -82,42 +166,36 @@ function App() {
     generationType: 'text-to-image',
     method: 'generations',
     ratio: '1:1',
-    size: 'auto',
+    resolution: '1k',
     imageCount: 1,
     inputImages: []
   });
 
+  const selectedProvider = models.find((model) => model.id === form.providerId);
+  const maxReferenceImages = selectedProvider?.maxReferenceImages ?? 16;
   const previewBatch = currentBatch;
   const generating = submittingJob || Boolean(currentBatch?.some((job) => job.status === 'queued' || job.status === 'running'));
   const referenceSummary = form.inputImages.length
     ? `已添加 ${form.inputImages.length} 张参考图，最多 ${maxReferenceImages} 张；总大小上限 ${formatBytes(maxReferenceTotalBytes)}，当前约 ${formatBytes(form.inputImages.reduce((total, image) => total + Number(image.bytes || dataUrlToBytes(image.dataUrl)), 0))}。`
     : '';
 
-  useEffect(() => {
-    if (shouldInstallClientDiagnostics()) installClientDiagnostics();
-    api('/api/models').then((data) => {
-      setModels(data.providers || []);
-      if (data.providers?.[0]) {
-        setForm((current) => ({ ...current, providerId: current.providerId || data.providers[0].id }));
-      }
-    }).catch(() => setToast('模型列表加载失败'));
-  }, []);
+  async function loadProviders() {
+    const data = await api('/api/models', { token });
+    const nextModels = (data.providers || []).filter((model) => model.id === 'gpt');
+    setModels(nextModels);
+    if (nextModels[0]?.magius) {
+      setForm((current) => ['responses', 'chat'].includes(current.method) ? { ...current, method: 'generations' } : current);
+    }
+  }
 
   useEffect(() => {
-    if (!token) return;
-
-    api('/api/me', { token })
-      .then((data) => setUser(data.user))
-      .catch(() => handleLogout());
+    loadProviders().catch(() => setToast('模型列表加载失败'));
   }, [token]);
 
   useEffect(() => {
-    if (!token || !user) return;
-
-    api('/api/settings', { token })
-      .then((data) => setSettings({ ...defaultSettings(), ...(data.settings || {}) }))
-      .catch((error) => setToast(error.message));
-  }, [token, user]);
+    if (!token || user.role !== 'admin' || !shouldInstallClientDiagnostics()) return;
+    return installClientDiagnostics(token);
+  }, [token, user.role]);
 
   useEffect(() => {
     if (!token || !user) return;
@@ -131,7 +209,7 @@ function App() {
 
         const activeGroups = groupJobsByBatch(activeData.jobs || []);
         if (activeGroups.length) {
-          setCurrentBatch(activeGroups[0]);
+          setCurrentBatch((current) => current || activeGroups[0]);
         }
       } catch (error) {
         if (!cancelled) setToast(error.message);
@@ -151,77 +229,36 @@ function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  useEffect(() => {
-    const pendingIds = (currentBatch || []).filter((job) => job.status === 'queued' || job.status === 'running').map((job) => job.id);
-    if (!token || !pendingIds.length) return;
+  const trackedJobIds = (currentBatch || [])
+    .filter((job) => !job.pendingLocal && (job.status === 'queued' || job.status === 'running'))
+    .map((job) => job.id).join('|');
 
-    // 批量任务统一用轮询跟踪进度：多张图并行生成时比多路 SSE 更简单可靠。
+  useEffect(() => {
+    if (!trackedJobIds) return;
+
     let cancelled = false;
+    let timer;
+    const ids = trackedJobIds.split('|');
 
     async function pollBatch() {
-      try {
-        const updates = await Promise.all(pendingIds.map((id) => api(`/api/jobs/${id}`, { token }).then((data) => data.job).catch(() => null)));
-        if (cancelled) return;
+      const updates = await Promise.all(ids.map((id) => api(`/api/jobs/${id}`, { token }).then((data) => data.job).catch(() => null)));
+      if (cancelled) return;
 
-        setCurrentBatch((current) => {
-          if (!current) return current;
-          return current.map((job) => {
-            const updated = updates.find((item) => item?.id === job.id);
-            return updated || job;
-          });
-        });
-      } catch {
-        // 单次轮询失败不打断跟踪，下一轮继续。
-      }
+      setCurrentBatch((current) => current?.map((job) => updates.find((item) => item?.id === job.id) || job) || null);
+      timer = setTimeout(pollBatch, 1600);
     }
 
-    const timer = setInterval(pollBatch, 1600);
     pollBatch();
-
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      clearTimeout(timer);
     };
-  }, [token, (currentBatch || []).map((job) => `${job.id}:${job.status}`).join('|')]);
+  }, [token, trackedJobIds]);
 
   useEffect(() => {
     document.body.classList.toggle('modal-open', Boolean(lightboxJob || settingsOpen || passwordOpen || usersOpen));
     return () => document.body.classList.remove('modal-open');
   }, [lightboxJob, settingsOpen, passwordOpen, usersOpen]);
-
-  function handleLogout() {
-    localStorage.removeItem('image-studio-token');
-    setToken('');
-    setUser(null);
-    setView('studio');
-    setCurrentBatch(null);
-    setUsersOpen(false);
-    setAdminUsers([]);
-  }
-
-  async function handleLogin(event) {
-    event.preventDefault();
-    setToast('');
-
-    const credentials = sanitizeAuthForm(loginForm);
-    const validationError = validateAuthForm(credentials, { allowAdmin: authMode === 'login' });
-    if (validationError) {
-      setToast(validationError);
-      return;
-    }
-
-    try {
-      const data = await api(authMode === 'login' ? '/api/auth/login' : '/api/auth/register', {
-        method: 'POST',
-        body: credentials
-      });
-      localStorage.setItem('image-studio-token', data.token);
-      setToken(data.token);
-      setUser(data.user);
-    } catch (error) {
-      setToast(error.message);
-    }
-  }
 
   async function handleGenerate(event) {
     event.preventDefault();
@@ -235,7 +272,7 @@ function App() {
 
     setSubmittingJob(true);
     const imageCount = Math.min(4, Math.max(1, Number(form.imageCount) || 1));
-    const providerName = models.find((model) => model.id === form.providerId)?.name || (form.providerId === 'grok' ? 'Grok' : 'GPT');
+    const providerName = models.find((model) => model.id === form.providerId)?.name || 'GPT';
     setCurrentBatch(createPendingBatch(form, imageCount, providerName));
 
     try {
@@ -254,12 +291,12 @@ function App() {
     }
   }
 
-  async function handleSaveSettings(event, tab = settingsTab) {
+  async function handleSaveSettings(event) {
     event?.preventDefault?.();
     event?.stopPropagation?.();
     setToast('');
 
-    const validationError = validateSettingsForTab(settings, tab, { requireComplete: settingsMode === 'user' });
+    const validationError = validateGptSettings(settings, settingsMode === 'user');
     if (validationError) {
       setToast(validationError);
       return;
@@ -271,18 +308,19 @@ function App() {
         token,
         body: settings
       });
-      setSettings({ ...defaultSettings(), ...(data.settings || {}) });
+      setSettings(gptSettings(data.settings));
       setToast(settingsMode === 'admin' ? '默认模型配置已保存' : '模型配置已保存');
       setSettingsOpen(false);
+      await loadProviders().catch(() => setToast('配置已保存，暂时无法刷新模型能力，请刷新页面。'));
     } catch (error) {
       setToast(error.message);
     }
   }
 
-  async function handleFetchModels(providerId = settingsTab, event) {
+  async function handleFetchModels(event) {
     event?.preventDefault?.();
     event?.stopPropagation?.();
-    const validationError = validateSettingsForTab(settings, providerId, { requireComplete: true, allowPartialModels: true });
+    const validationError = validateGptSettings(settings, true);
     if (validationError) {
       setToast(validationError);
       return;
@@ -293,45 +331,39 @@ function App() {
       const data = await api('/api/settings/models', {
         method: 'POST',
         token,
-        body: { providerId, settings, mode: settingsMode }
+        body: { providerId: 'gpt', settings, mode: settingsMode }
       });
-      setAvailableModels((current) => ({ ...current, [providerId]: data.models || [] }));
+      setAvailableModels(data.models || []);
       setToast(data.models?.length ? '模型列表已获取，当前类型的模型输入框均可选择' : '接口未返回模型列表');
     } catch (error) {
       setToast(error.message);
     }
   }
 
-  async function openUserSettings() {
-    setSettingsMode('user');
+  async function openSettings(mode) {
+    const requestId = ++settingsRequestRef.current;
+    setSettingsOpen(false);
     setPasswordOpen(false);
     setUsersOpen(false);
-    setSettingsOpen(true);
-    try {
-      const data = await api('/api/settings', { token });
-      setSettings({ ...defaultSettings(), ...(data.settings || {}) });
-    } catch (error) {
-      setToast(error.message);
-    }
-  }
+    setToast('正在读取模型配置…');
 
-  async function openAdminSettings() {
-    setSettingsMode('admin');
-    setPasswordOpen(false);
-    setUsersOpen(false);
-    setSettingsOpen(true);
     try {
-      const data = await api('/api/admin/settings', { token });
-      setSettings({ ...defaultSettings(), ...(data.settings || {}) });
+      const data = await api(mode === 'admin' ? '/api/admin/settings' : '/api/settings', { token });
+      if (settingsRequestRef.current !== requestId) return;
+      setSettingsMode(mode);
+      setSettings(gptSettings(data.settings));
+      setAvailableModels([]);
+      setSettingsOpen(true);
+      setToast('');
     } catch (error) {
-      setToast(error.message);
+      if (settingsRequestRef.current === requestId) setToast(error.message);
     }
   }
 
   async function openUsersPanel() {
+    settingsRequestRef.current += 1;
     setSettingsOpen(false);
     setPasswordOpen(false);
-    setShowAllPasswords(false);
     setUsersOpen(true);
     try {
       const data = await api('/api/admin/users', { token });
@@ -354,8 +386,10 @@ function App() {
   }
 
   function openPasswordSettings() {
+    settingsRequestRef.current += 1;
     setSettingsOpen(false);
     setUsersOpen(false);
+    setPasswordForm({ currentPassword: '', newPassword: '' });
     setPasswordOpen(true);
   }
 
@@ -377,8 +411,7 @@ function App() {
       });
       // 服务端改密后旧 token 全部失效，用返回的新 token 续期当前设备。
       if (data.token) {
-        localStorage.setItem('image-studio-token', data.token);
-        setToken(data.token);
+        onTokenChange(data.token, token);
       }
       setPasswordForm({ currentPassword: '', newPassword: '' });
       setPasswordOpen(false);
@@ -430,7 +463,6 @@ function App() {
       }
 
       setForm((current) => ({ ...current, inputImages: [...current.inputImages, ...acceptedImages].slice(0, maxReferenceImages), generationType: 'image-to-image' }));
-      setReferenceInfo('');
       setToast(acceptedImages.length < compressedImages.length || files.length > selectedFiles.length ? `已添加 ${acceptedImages.length} 张，数量或总大小达到上限。` : '参考图已压缩并添加');
     } catch (error) {
       setToast(error.message);
@@ -468,42 +500,11 @@ function App() {
   }
 
   function openHistory() {
+    settingsRequestRef.current += 1;
     setSettingsOpen(false);
     setPasswordOpen(false);
     setUsersOpen(false);
     setView('history');
-  }
-
-  if (!user) {
-    return (
-      <main className="login-page">
-        <section className="login-card">
-          <div>
-            <p className="kicker">AI Image Platform</p>
-            <h1>{authMode === 'login' ? '登录' : '注册'}</h1>
-            <p className="muted">账号 5-15 位，只能使用英文字母；密码 6-20 位，支持英文、数字和常见特殊符号。</p>
-          </div>
-          <form className="login-form" onSubmit={handleLogin}>
-            <label>
-              <span>账号</span>
-              <input value={loginForm.username} maxLength="15" onChange={(event) => setLoginForm({ ...loginForm, username: sanitizeUsername(event.target.value) })} />
-            </label>
-            <label>
-              <span>密码</span>
-              <input type="password" value={loginForm.password} maxLength="20" onChange={(event) => setLoginForm({ ...loginForm, password: sanitizePassword(event.target.value) })} />
-            </label>
-            <button type="submit">{authMode === 'login' ? '进入工作台' : '注册并进入'}</button>
-          </form>
-          <button className="auth-switch" type="button" onClick={() => {
-            setAuthMode(authMode === 'login' ? 'register' : 'login');
-            setToast('');
-          }}>
-            {authMode === 'login' ? '没有账号，去注册' : '已有账号，去登录'}
-          </button>
-          {toast ? <p className="toast">{toast}</p> : null}
-        </section>
-      </main>
-    );
   }
 
   return (
@@ -518,11 +519,11 @@ function App() {
           {view === 'history'
             ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, () => setView('studio'))} onClick={() => runTopbarAction(() => setView('studio'))}>返回工作台</button>
             : <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openHistory)} onClick={() => runTopbarAction(openHistory)}>历史记录</button>}
-          <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openUserSettings)} onClick={() => runTopbarAction(openUserSettings)}>模型配置</button>
-          {user.role === 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openAdminSettings)} onClick={() => runTopbarAction(openAdminSettings)}>默认模型配置</button> : null}
+          <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, () => openSettings('user'))} onClick={() => runTopbarAction(() => openSettings('user'))}>模型配置</button>
+          {user.role === 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, () => openSettings('admin'))} onClick={() => runTopbarAction(() => openSettings('admin'))}>默认模型配置</button> : null}
           {user.role === 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openUsersPanel)} onClick={() => runTopbarAction(openUsersPanel)}>用户管理</button> : null}
           <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openPasswordSettings)} onClick={() => runTopbarAction(openPasswordSettings)}>修改密码</button>
-          <button type="button" onClick={handleLogout}>退出</button>
+          <button type="button" onClick={onLogout}>退出</button>
         </div>
       </header>
 
@@ -531,8 +532,6 @@ function App() {
           settings={settings}
           setSettings={setSettings}
           availableModels={availableModels}
-          activeTab={settingsTab}
-          setActiveTab={setSettingsTab}
           mode={settingsMode}
           onFetchModels={handleFetchModels}
           onSubmit={handleSaveSettings}
@@ -552,8 +551,6 @@ function App() {
       {usersOpen ? createPortal((
         <UsersPanel
           users={adminUsers}
-          showAll={showAllPasswords}
-          onToggleAll={() => setShowAllPasswords((current) => !current)}
           onClose={() => setUsersOpen(false)}
         />
       ), document.body) : null}
@@ -571,45 +568,26 @@ function App() {
       ) : (
       <section className="workspace">
         <form className="card composer" onSubmit={handleGenerate}>
-          <ProviderTabs models={models} selectedId={form.providerId} onSelect={(providerId) => {
-            const selected = models.find((model) => model.id === providerId);
-            const rememberedMethod = providerMethods[providerId] || 'generations';
-            setForm((current) => ({
-              ...current,
-              providerId,
-              generationType: selected?.supportsImageToImage ? current.generationType : 'text-to-image',
-              method: rememberedMethod,
-              inputImages: selected?.supportsImageToImage ? current.inputImages : []
-            }));
-            if (!selected?.supportsImageToImage) setReferenceInfo('');
-          }} />
           <div className="section-head">
             <h2>生成设置</h2>
             <span>{form.generationType === 'image-to-image' ? '图生图' : '文生图'}</span>
           </div>
 
-          <GenerationTypePicker models={models} form={form} setForm={setForm} setReferenceInfo={setReferenceInfo} />
-          <MethodPicker models={models} form={form} setForm={setForm} setProviderMethods={setProviderMethods} />
+          <GenerationTypePicker models={models} form={form} setForm={setForm} />
+          <MethodPicker models={models} form={form} setForm={setForm} />
 
           <label className="field">
             <span>提示词</span>
             <textarea value={form.prompt} placeholder="描述你想生成的画面，例如主体、场景、风格、光线和构图。" rows="7" maxLength="600" onChange={(event) => setForm({ ...form, prompt: event.target.value })} />
           </label>
 
-          <div className="form-grid">
-            <label className="field">
-              <span>分辨率</span>
-              <select value={form.size} onChange={(event) => setForm({ ...form, size: event.target.value, ratio: event.target.value })}>
-                {sizeOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-              </select>
-            </label>
-            <label className="field">
-              <span>生成数量</span>
-              <select value={form.imageCount} onChange={(event) => setForm({ ...form, imageCount: Number(event.target.value) })}>
-                {[1, 2, 3, 4].map((count) => <option key={count} value={count}>{count} 张</option>)}
-              </select>
-            </label>
-          </div>
+          <GenerationSizePicker form={form} selected={selectedProvider} onChange={(patch) => setForm((current) => ({ ...current, ...patch }))} />
+          <label className="field">
+            <span>生成数量</span>
+            <select value={form.imageCount} onChange={(event) => setForm({ ...form, imageCount: Number(event.target.value) })}>
+              {[1, 2, 3, 4].map((count) => <option key={count} value={count}>{count} 张</option>)}
+            </select>
+          </label>
 
           {form.generationType === 'image-to-image' ? (
             <>
@@ -617,7 +595,7 @@ function App() {
                 <input type="file" accept="image/*" multiple onChange={handleReferenceUpload} />
                 <span>{form.inputImages.length ? `继续添加参考图（${form.inputImages.length}/${maxReferenceImages}）` : '上传参考图'}</span>
               </label>
-              <p className="reference-info">官方 GPT Image edits 最多支持 {maxReferenceImages} 张参考图。本应用限制参考图总大小约 {formatBytes(maxReferenceTotalBytes)}，避免接口请求过大失败。</p>
+              <p className="reference-info">最多上传 {maxReferenceImages} 张参考图，合计不超过 {formatBytes(maxReferenceTotalBytes)}。实际支持张数取决于模型服务商。</p>
               {referenceSummary ? <p className="reference-info">{referenceSummary}</p> : null}
             </>
           ) : null}
@@ -741,7 +719,7 @@ function BatchPreview({ batch, user, token, onOpen, onCopy, onDownload, download
           <div className="batch-cell" key={job.id}>
             {job.status === 'completed' && job.imageUrl ? (
               <button className="image-button" type="button" onClick={() => onOpen(job)}>
-                <img src={imageSrc(job.imageUrl, token)} alt={`${job.prompt}（第 ${index + 1} 张）`} />
+                <JobImage imageUrl={job.imageUrl} token={token} alt={`${job.prompt}（第 ${index + 1} 张）`} />
               </button>
             ) : job.status === 'failed' ? (
               <div className="batch-placeholder failed">第 {index + 1} 张失败{job.error ? `：${failureHint(job.error)}` : ''}</div>
@@ -784,27 +762,14 @@ function JobProgress({ job }) {
   );
 }
 
-function ProviderTabs({ models, selectedId, onSelect }) {
-  return (
-    <div className="provider-tabs">
-      {models.map((model) => (
-        <button key={model.id} className={model.id === selectedId ? 'active' : ''} type="button" onClick={() => onSelect(model.id)}>
-          {model.id.includes('grok') ? 'Grok' : 'GPT'}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function GenerationTypePicker({ models, form, setForm, setReferenceInfo }) {
+function GenerationTypePicker({ models, form, setForm }) {
   const selected = models.find((model) => model.id === form.providerId);
 
   return (
     <div className="segmented">
       <button className={form.generationType === 'text-to-image' ? 'active' : ''} type="button" onClick={() => {
-        setForm({ ...form, generationType: 'text-to-image', inputImages: [] });
-        setReferenceInfo('');
-      }}>文生图</button>
+        setForm({ ...form, ...sizeForProvider(form, selected, 'text-to-image'), generationType: 'text-to-image', inputImages: [] });
+        }}>文生图</button>
       <button className={form.generationType === 'image-to-image' ? 'active' : ''} type="button" disabled={!selected?.supportsImageToImage} onClick={() => setForm({ ...form, generationType: 'image-to-image' })}>
         图生图
       </button>
@@ -818,7 +783,7 @@ function ReferenceGrid({ images, token = '', onOpen, onRemove, readonly = false 
       {images.map((image, index) => (
         <div className="reference-thumb" key={image.id || `${image.dataUrl}-${index}`}>
           <button type="button" onClick={() => onOpen(image)}>
-            <img src={imageSrc(image.dataUrl || image, token)} alt={image.name || `参考图 ${index + 1}`} />
+            <JobImage imageUrl={image.dataUrl || image} token={token} alt={image.name || `参考图 ${index + 1}`} />
           </button>
           {!readonly ? <button className="reference-remove" type="button" aria-label="删除参考图" onClick={() => onRemove(image.id)}>×</button> : null}
         </div>
@@ -827,7 +792,7 @@ function ReferenceGrid({ images, token = '', onOpen, onRemove, readonly = false 
   );
 }
 
-function MethodPicker({ models, form, setForm, setProviderMethods }) {
+function MethodPicker({ models, form, setForm }) {
   const selected = models.find((model) => model.id === form.providerId);
 
   if (form.generationType === 'image-to-image') return null;
@@ -837,10 +802,7 @@ function MethodPicker({ models, form, setForm, setProviderMethods }) {
       {methods.map((method) => {
         const disabled = method.value === 'responses' ? !selected?.supportsResponses : method.value === 'chat' ? !selected?.supportsChatCompletions : false;
         return (
-          <button key={method.value} className={form.method === method.value ? 'active' : ''} type="button" disabled={disabled} onClick={() => {
-            setProviderMethods((current) => ({ ...current, [form.providerId]: method.value }));
-            setForm({ ...form, method: method.value });
-          }}>
+          <button key={method.value} className={form.method === method.value ? 'active' : ''} type="button" disabled={disabled} onClick={() => setForm({ ...form, method: method.value })}>
             {method.label}
           </button>
         );
@@ -849,8 +811,8 @@ function MethodPicker({ models, form, setForm, setProviderMethods }) {
   );
 }
 
-function SettingsDialog({ inline = false, settings, setSettings, availableModels, activeTab, setActiveTab, mode, onFetchModels, onSubmit, onClose }) {
-  const [visibleKeys, setVisibleKeys] = useState({ gpt: false, grok: false });
+function SettingsDialog({ inline = false, settings, setSettings, availableModels, mode, onFetchModels, onSubmit, onClose }) {
+  const [keyVisible, setKeyVisible] = useState(false);
 
   function handleClose(event) {
     event?.preventDefault?.();
@@ -863,42 +825,25 @@ function SettingsDialog({ inline = false, settings, setSettings, availableModels
         <form className="settings-card" onSubmit={(event) => event.preventDefault()}>
           <div className="section-head">
             <h2>{mode === 'admin' ? '默认模型配置' : '模型配置'}</h2>
-            <span>{activeTab === 'gpt' ? 'GPT' : 'Grok'}</span>
+            <span>GPT</span>
           </div>
           <p className="muted compact">
             {mode === 'admin' ? '这里配置所有用户默认使用的模型服务。用户自己的模型配置会优先于默认配置。' : '未填写时会使用管理员默认配置；默认配置不可用时，生成任务会提示你自行配置或通知管理员。'}
           </p>
-          <div className="segmented settings-tabs">
-            <button className={activeTab === 'gpt' ? 'active' : ''} type="button" onClick={() => setActiveTab('gpt')}>GPT 配置</button>
-            <button className={activeTab === 'grok' ? 'active' : ''} type="button" onClick={() => setActiveTab('grok')}>Grok 配置</button>
-          </div>
           <div className="settings-grid">
-            {activeTab === 'gpt' ? (
-              <>
-                <label className="field full">
-                  <span>GPT Base URL</span>
-                  <input value={settings.baseUrl} placeholder="https://api.openai.com/v1" onChange={(event) => setSettings({ ...settings, baseUrl: event.target.value })} />
-                </label>
-                <SecretInput label="GPT API Key" value={settings.apiKey} placeholder="sk-..." visible={visibleKeys.gpt} onToggle={() => setVisibleKeys((current) => ({ ...current, gpt: !current.gpt }))} onChange={(value) => setSettings({ ...settings, apiKey: value })} />
-                <ModelInput label="Images 模型" value={settings.generationModel} placeholder="gpt-image-2" models={availableModels.gpt || []} providerId="gpt" onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, generationModel: value })} />
-                <ModelInput label="Edits 模型" value={settings.editModel} placeholder="gpt-image-2" models={availableModels.gpt || []} providerId="gpt" onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, editModel: value })} />
-                <ModelInput label="Responses 模型" value={settings.responsesModel} placeholder="gpt-5.4-mini" models={availableModels.gpt || []} providerId="gpt" onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, responsesModel: value })} />
-                <ModelInput label="Chat 模型" value={settings.chatModel} placeholder="gpt-5.4-mini" models={availableModels.gpt || []} providerId="gpt" onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, chatModel: value })} />
-              </>
-            ) : (
-              <>
-                <label className="field full">
-                  <span>Grok Base URL</span>
-                  <input value={settings.grokBaseUrl} placeholder="https://api.x.ai/v1" onChange={(event) => setSettings({ ...settings, grokBaseUrl: event.target.value })} />
-                </label>
-                <SecretInput label="Grok API Key" value={settings.grokApiKey} placeholder="xai-..." visible={visibleKeys.grok} onToggle={() => setVisibleKeys((current) => ({ ...current, grok: !current.grok }))} onChange={(value) => setSettings({ ...settings, grokApiKey: value })} />
-                <ModelInput label="Grok 模型" value={settings.grokModel} placeholder="grok-imagine-image-quality" models={availableModels.grok || []} providerId="grok" onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, grokModel: value })} full />
-              </>
-            )}
+            <label className="field full">
+              <span>GPT Base URL</span>
+              <input value={settings.baseUrl} placeholder="https://api.openai.com/v1" onChange={(event) => setSettings({ ...settings, baseUrl: event.target.value })} />
+            </label>
+            <SecretInput label="GPT API Key" value={settings.apiKey} placeholder="sk-..." visible={keyVisible} onToggle={() => setKeyVisible((current) => !current)} onChange={(value) => setSettings({ ...settings, apiKey: value })} />
+            <ModelInput label="Images 模型" value={settings.generationModel} placeholder="gpt-image-2.6" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, generationModel: value })} />
+            <ModelInput label="Edits 模型" value={settings.editModel} placeholder="gpt-image-2.6" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, editModel: value })} />
+            <ModelInput label="Responses 模型" value={settings.responsesModel} placeholder="gpt-5.4-mini" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, responsesModel: value })} />
+            <ModelInput label="Chat 模型" value={settings.chatModel} placeholder="gpt-5.4-mini" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, chatModel: value })} />
           </div>
           <div className="settings-actions">
             <button className="ghost" type="button" onClick={handleClose}>关闭</button>
-            <button className="primary" type="button" onClick={(event) => onSubmit(event, activeTab)}>保存{activeTab === 'gpt' ? ' GPT ' : ' Grok '}{mode === 'admin' ? '默认配置' : '配置'}</button>
+            <button className="primary" type="button" onClick={onSubmit}>保存 GPT {mode === 'admin' ? '默认配置' : '配置'}</button>
           </div>
         </form>
       </div>
@@ -959,15 +904,15 @@ function PasswordDialog({ inline = false, form, setForm, onSubmit, onClose }) {
   );
 }
 
-function ModelInput({ label, value, placeholder, models, providerId, onFetchModels, onChange, full }) {
-  const listId = `available-models-${providerId}`;
-  const inputId = `model-input-${providerId}-${label}`;
+function ModelInput({ label, value, placeholder, models, onFetchModels, onChange }) {
+  const listId = `available-models-${label.replaceAll(' ', '-')}`;
+  const inputId = `model-input-${label}`;
 
   return (
-    <div className={full ? 'field full' : 'field'}>
+    <div className="field">
       <div className="model-label">
         <label htmlFor={inputId}>{label}</label>
-        <button className="model-fetch" type="button" title="基于当前 URL 和 Key 获取模型列表" aria-label="获取模型列表" onClick={(event) => onFetchModels(providerId, event)}>↻</button>
+        <button className="model-fetch" type="button" title="基于当前 URL 和 Key 获取模型列表" aria-label="获取模型列表" onClick={onFetchModels}>↻</button>
       </div>
       <input id={inputId} list={listId} value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value)} />
       <datalist id={listId}>
@@ -993,7 +938,7 @@ function ImagePreview({ job, user, token, onOpen, onCopy, onDownload, downloadin
   return (
     <article className="image-result">
       <button className="image-button" type="button" onClick={() => onOpen(job)}>
-        <img src={imageSrc(job.imageUrl, token)} alt={job.prompt} />
+        <JobImage imageUrl={job.imageUrl} token={token} alt={job.prompt} />
       </button>
       <ImageCaption job={job} user={user} token={token} onCopy={onCopy} onDownload={onDownload} downloadingIds={downloadingIds} showOwner={false} />
     </article>
@@ -1012,6 +957,10 @@ function ImageCaption({ job, jobs, user, token = '', onCopy, onDownload, onDelet
   return (
     <div className="caption">
       {showOwner && user.role === 'admin' && job.username ? <p className="owner">账号：{job.username}</p> : null}
+      {job.resolution ? <p className="reference-info">
+        {job.resolution.toUpperCase()} · {job.ratio === 'original' ? '跟随原图' : job.ratio}
+        {job.providerId === 'gpt' && job.size ? ' · ' + (job.size === 'auto' ? '原图尺寸由上游确定' : '请求尺寸 ' + job.size.replace('x', ' × ')) : ''}
+      </p> : null}
       <p>{job.prompt}</p>
       <div className="actions">
         <button type="button" onClick={(event) => handleActionClick(event, () => onCopy(job.prompt))}>复制提示词</button>
@@ -1128,7 +1077,7 @@ function HistoryItem({ group, user, token, onOpen, onCopy, onDownload, downloadi
         event.stopPropagation();
         if (lead.imageUrl) onOpen(lead);
       }}>
-        {lead.imageUrl ? <img src={imageSrc(lead.imageUrl, token)} alt={lead.prompt} /> : <span>{lead.progress}%</span>}
+        {lead.imageUrl ? <JobImage imageUrl={lead.imageUrl} token={token} alt={lead.prompt} /> : <span>{lead.progress}%</span>}
         {group.length > 1 ? <span className="batch-badge">{completedJobs.length}张</span> : null}
       </button>
       <div className="history-main">
@@ -1144,7 +1093,7 @@ function HistoryItem({ group, user, token, onOpen, onCopy, onDownload, downloadi
                 event.stopPropagation();
                 onOpen(job);
               }}>
-                <img src={imageSrc(job.imageUrl, token)} alt={`${job.prompt}（第 ${index + 1} 张）`} />
+                <JobImage imageUrl={job.imageUrl} token={token} alt={`${job.prompt}（第 ${index + 1} 张）`} />
               </button>
             ))}
           </div>
@@ -1160,7 +1109,7 @@ function failureHint(message) {
   const text = String(message || '生成失败，请稍后重试。');
   if (/API Key|401|unauthorized/i.test(text)) return `${text} 请检查模型配置里的 API Key。`;
   if (/model|模型/i.test(text)) return `${text} 请检查模型名称，或点击模型配置中的获取模型列表。`;
-  if (/size|resolution|分辨率/i.test(text)) return `${text} 可尝试选择自动分辨率。`;
+  if (/size|resolution|分辨率/i.test(text)) return `${text} 可尝试降低分辨率或更换比例。`;
   if (/timeout|network|fetch/i.test(text)) return `${text} 请检查接口地址或网络连通性。`;
   return text;
 }
@@ -1191,7 +1140,7 @@ function ConfirmDialog({ group, user, onCancel, onConfirm }) {
   );
 }
 
-function UsersPanel({ users, showAll, onToggleAll, onClose }) {
+function UsersPanel({ users, onClose }) {
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="settings-modal users-modal" onClick={(event) => event.stopPropagation()}>
@@ -1200,21 +1149,15 @@ function UsersPanel({ users, showAll, onToggleAll, onClose }) {
             <h2>用户管理</h2>
             <span>{users.length} 个账号</span>
           </div>
-          <p className="muted compact">这里显示所有注册账号及其密码，密码默认隐藏，点击右侧按钮可一键全部显示或隐藏。</p>
-          <div className="users-toolbar">
-            <button type="button" onClick={onToggleAll}>{showAll ? '一键隐藏密码' : '一键显示密码'}</button>
-          </div>
           <div className="users-table">
             <div className="users-row users-head">
               <span>账号</span>
-              <span>密码</span>
               <span>角色</span>
               <span>注册时间</span>
             </div>
             {users.map((item) => (
               <div className="users-row" key={item.id}>
                 <span className="users-name">{item.username}</span>
-                <span className="users-password">{showAll ? item.password : '••••••••'}</span>
                 <span>{item.role === 'admin' ? '管理员' : '用户'}</span>
                 <span className="users-date">{item.createdAt ? item.createdAt.slice(0, 10) : '—'}</span>
               </div>
@@ -1235,18 +1178,47 @@ function Lightbox({ job, user, token, onClose, onCopy, onDownload, downloadingId
     <div className="lightbox" onClick={onClose}>
       <div className="lightbox-panel" onClick={(event) => event.stopPropagation()}>
         <button className="close" type="button" onClick={onClose}>关闭</button>
-        <img src={imageSrc(job.imageUrl, token)} alt={job.prompt} />
+        <JobImage imageUrl={job.imageUrl} token={token} alt={job.prompt} />
         {job.referencePreview ? <p className="reference-preview-caption">{job.prompt}</p> : <ImageCaption job={job} user={user} token={token} onCopy={onCopy} onDownload={onDownload} downloadingIds={downloadingIds} showOwner={false} />}
       </div>
     </div>
   );
 }
 
-function imageSrc(url, token) {
-  const text = String(url || '');
-  if (!text || text.startsWith('data:') || text.startsWith('http://') || text.startsWith('https://')) return text;
-  const separator = text.includes('?') ? '&' : '?';
-  return `${text}${separator}token=${encodeURIComponent(token || '')}`;
+function JobImage({ imageUrl, token, ...attributes }) {
+  const protectedImage = isProtectedImage(imageUrl);
+  const [loadedImage, setLoadedImage] = useState(null);
+
+  useEffect(() => {
+    if (!protectedImage || !token) return;
+
+    const controller = new AbortController();
+    let objectUrl;
+    fetch(imageUrl, {
+      cache: 'no-store',
+      headers: { Authorization: 'Bearer ' + token },
+      signal: controller.signal
+    }).then((response) => {
+      if (!response.ok) throw new Error('图片读取失败');
+      return response.blob();
+    }).then((blob) => {
+      if (controller.signal.aborted) return;
+      objectUrl = URL.createObjectURL(blob);
+      setLoadedImage({ imageUrl, token, objectUrl });
+    }).catch(() => {});
+
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [imageUrl, protectedImage, token]);
+
+  const matched = loadedImage?.imageUrl === imageUrl && loadedImage?.token === token;
+  return <img {...attributes} src={protectedImage ? (matched ? loadedImage.objectUrl : undefined) : imageUrl || undefined} />;
+}
+
+function isProtectedImage(imageUrl) {
+  return String(imageUrl || '').startsWith('/api/jobs/');
 }
 
 async function api(path, options = {}) {
@@ -1323,8 +1295,8 @@ async function compressImage(file) {
   return {
     dataUrl,
     bytes: dataUrlToBytes(dataUrl),
-    width: canvas.width,
-    height: canvas.height
+    width: image.naturalWidth,
+    height: image.naturalHeight
   };
 }
 
@@ -1347,16 +1319,6 @@ function formatBytes(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function downloadImage(job, token = '') {
-  const anchor = document.createElement('a');
-  anchor.href = imageSrc(job.imageUrl, token);
-  anchor.download = `image-studio-${job.id}.png`;
-  anchor.rel = 'noopener';
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-}
-
 async function downloadJobs(jobs, token = '') {
   if (jobs.length === 1) {
     const item = await fetchJobImage(jobs[0], token);
@@ -1376,7 +1338,8 @@ async function downloadJobs(jobs, token = '') {
 }
 
 async function fetchJobImage(job, token = '') {
-  const response = await fetch(imageSrc(job.imageUrl, token), { cache: 'no-store' });
+  const headers = isProtectedImage(job.imageUrl) && token ? { Authorization: 'Bearer ' + token } : {};
+  const response = await fetch(job.imageUrl, { cache: 'no-store', headers });
   if (!response.ok) throw new Error(`图片下载失败：${response.status}`);
   return { blob: await response.blob() };
 }
@@ -1394,7 +1357,7 @@ function triggerBlobDownload(blob, fileName) {
 }
 
 function imageFileName(job, mimeType = '') {
-  const extension = mimeType.includes('jpeg') ? 'jpg' : mimeType.includes('webp') ? 'webp' : 'png';
+  const extension = ({ 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/avif': 'avif', 'image/gif': 'gif', 'image/svg+xml': 'svg' })[mimeType] || 'png';
   return `image-studio-${job.id}.${extension}`;
 }
 
@@ -1541,34 +1504,33 @@ function validateGenerateForm(form, models) {
   if (!prompt) return '请先输入提示词再开始生成。';
   if (prompt.length > 600) return '提示词最长 600 字。';
   if (!['auto', 'generations', 'responses', 'chat'].includes(form.method)) return '请选择正确的调用方式。';
-  if (form.method === 'responses' && !selected.supportsResponses) return '当前模型入口不支持 Responses 调用方式。';
-  if (form.method === 'chat' && !selected.supportsChatCompletions) return '当前模型入口不支持 Chat 调用方式。';
-  if (!sizeOptions.some((option) => option.value === form.size)) return '请选择正确的分辨率。';
+  if (form.generationType === 'text-to-image' && form.method === 'responses' && !selected.supportsResponses) return '当前模型入口不支持 Responses 调用方式。';
+  if (form.generationType === 'text-to-image' && form.method === 'chat' && !selected.supportsChatCompletions) return '当前模型入口不支持 Chat 调用方式。';
+  const sizeError = validateGenerationSize(form, selected);
+  if (sizeError) return sizeError;
   const imageCount = Number(form.imageCount);
   if (!Number.isInteger(imageCount) || imageCount < 1 || imageCount > 4) return '生成数量只能选择 1 到 4 张。';
   const totalBytes = form.inputImages.reduce((total, image) => total + Number(image.bytes || dataUrlToBytes(image.dataUrl)), 0);
+  const maxReferenceImages = selected.maxReferenceImages ?? 16;
   if (form.inputImages.length > maxReferenceImages) return `最多上传 ${maxReferenceImages} 张参考图。`;
   if (totalBytes > maxReferenceTotalBytes) return `参考图总大小最多 ${formatBytes(maxReferenceTotalBytes)}。`;
   return '';
 }
 
-function defaultSettings() {
+function gptSettings(settings = {}) {
   return {
-    baseUrl: '',
-    apiKey: '',
-    generationModel: '',
-    editModel: '',
-    responsesModel: '',
-    chatModel: '',
-    grokBaseUrl: '',
-    grokApiKey: '',
-    grokModel: ''
+    baseUrl: settings.baseUrl || '',
+    apiKey: settings.apiKey || '',
+    generationModel: settings.generationModel || '',
+    editModel: settings.editModel || '',
+    responsesModel: settings.responsesModel || '',
+    chatModel: settings.chatModel || ''
   };
 }
 
-function installClientDiagnostics() {
-  if (window.__imageStudioDiagnosticsInstalled) return;
-  window.__imageStudioDiagnosticsInstalled = true;
+function installClientDiagnostics(token) {
+  const controller = new AbortController();
+  const { signal } = controller;
 
   const sessionId = sessionStorage.getItem('image-studio-diagnostic-session') || createDiagnosticId();
   sessionStorage.setItem('image-studio-diagnostic-session', sessionId);
@@ -1587,14 +1549,9 @@ function installClientDiagnostics() {
       }
     });
 
-    if (keepalive && navigator.sendBeacon) {
-      navigator.sendBeacon('/api/diagnostics/client', new Blob([payload], { type: 'application/json' }));
-      return;
-    }
-
     fetch('/api/diagnostics/client', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
       body: payload,
       keepalive
     }).catch(() => {});
@@ -1602,22 +1559,22 @@ function installClientDiagnostics() {
 
   report('app-mounted', {
     navigationType: performance.getEntriesByType('navigation')[0]?.type || 'unknown',
-    referrer: document.referrer || ''
+    referrer: (document.referrer || '').split(/[?#]/, 1)[0]
   });
 
-  window.addEventListener('pageshow', (event) => report('pageshow', { persisted: event.persisted }));
-  window.addEventListener('pagehide', (event) => report('pagehide', { persisted: event.persisted }, true));
-  window.addEventListener('beforeunload', () => report('beforeunload', { lastScrollAt }, true));
-  document.addEventListener('visibilitychange', () => report('visibilitychange'));
+  window.addEventListener('pageshow', (event) => report('pageshow', { persisted: event.persisted }), { signal });
+  window.addEventListener('pagehide', (event) => report('pagehide', { persisted: event.persisted }, true), { signal });
+  window.addEventListener('beforeunload', () => report('beforeunload', { lastScrollAt }, true), { signal });
+  document.addEventListener('visibilitychange', () => report('visibilitychange'), { signal });
   document.addEventListener('scroll', () => {
     const now = Date.now();
     if (now - lastScrollAt < 1200) return;
     lastScrollAt = now;
     report('scroll-sample');
-  }, { passive: true, capture: true });
+  }, { passive: true, capture: true, signal });
   window.addEventListener('touchstart', (event) => {
     touchStartY = event.touches?.[0]?.clientY || 0;
-  }, { passive: true });
+  }, { passive: true, signal });
   window.addEventListener('touchmove', (event) => {
     const currentY = event.touches?.[0]?.clientY || 0;
     const scroller = currentScrollContainer(event.target);
@@ -1626,23 +1583,19 @@ function installClientDiagnostics() {
     if (movingDownAtTop || movingUpAtBottom) {
       report('blocked-edge-touch', { movingDownAtTop, movingUpAtBottom });
     }
-  }, { passive: true });
+  }, { passive: true, signal });
   document.addEventListener('click', (event) => {
     const target = event.target?.closest?.('a, button, input, select, textarea, label');
     if (!target) return;
     report('interaction', {
       tag: target.tagName,
       type: target.getAttribute('type') || '',
-      href: target.getAttribute('href') || '',
+      href: (target.getAttribute('href') || '').split(/[?#]/, 1)[0],
       text: target.textContent?.slice(0, 40) || ''
     });
-  }, true);
+  }, { capture: true, signal });
 
-  if (import.meta.hot) {
-    import.meta.hot.on('vite:beforeFullReload', (payload) => report('vite-before-full-reload', { payload }, true));
-    import.meta.hot.on('vite:beforeUpdate', (payload) => report('vite-before-update', { updates: payload?.updates?.map((item) => item.path) || [] }));
-    import.meta.hot.on('vite:error', (payload) => report('vite-error', { message: payload?.err?.message || '' }));
-  }
+  return () => controller.abort();
 }
 
 function shouldInstallClientDiagnostics() {
@@ -1660,32 +1613,12 @@ function createDiagnosticId() {
   return `diag-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function validateSettingsForTab(settings, tab, options = {}) {
-  const requireComplete = Boolean(options.requireComplete);
-  const allowPartialModels = Boolean(options.allowPartialModels);
-
-  if (tab === 'gpt') {
-    if (requireComplete && !settings.baseUrl && !settings.apiKey && !allowPartialModels && !settings.generationModel && !settings.editModel && !settings.responsesModel && !settings.chatModel) return '请先填写 GPT Base URL、API Key，并至少填写一个 GPT 模型后再保存。';
-    if (requireComplete && !settings.baseUrl) return '请填写 GPT Base URL。';
-    if (requireComplete && !settings.apiKey) return '请填写 GPT API Key。';
-    if (requireComplete && !allowPartialModels && !settings.generationModel && !settings.editModel && !settings.responsesModel && !settings.chatModel) return '请至少填写一个 GPT 模型。';
-    if (settings.baseUrl && !/^https?:\/\//.test(settings.baseUrl)) return 'GPT Base URL 必须以 http:// 或 https:// 开头。';
-    if (settings.apiKey && !settings.baseUrl) return '填写 GPT API Key 后，请同时填写 GPT Base URL。';
-    if (settings.baseUrl && !settings.apiKey) return '填写 GPT Base URL 后，请同时填写 GPT API Key。';
-    if (!allowPartialModels && settings.baseUrl && !settings.generationModel && !settings.editModel && !settings.responsesModel && !settings.chatModel) return '请至少填写一个 GPT 模型。';
-  }
-
-  if (tab === 'grok') {
-    if (requireComplete && !settings.grokBaseUrl && !settings.grokApiKey && !allowPartialModels && !settings.grokModel) return '请先填写 Grok Base URL、API Key 和模型后再保存。';
-    if (requireComplete && !settings.grokBaseUrl) return '请填写 Grok Base URL。';
-    if (requireComplete && !settings.grokApiKey) return '请填写 Grok API Key。';
-    if (requireComplete && !allowPartialModels && !settings.grokModel) return '请填写 Grok 模型。';
-    if (settings.grokBaseUrl && !/^https?:\/\//.test(settings.grokBaseUrl)) return 'Grok Base URL 必须以 http:// 或 https:// 开头。';
-    if (settings.grokApiKey && !settings.grokBaseUrl) return '填写 Grok API Key 后，请同时填写 Grok Base URL。';
-    if (settings.grokBaseUrl && !settings.grokApiKey) return '填写 Grok Base URL 后，请同时填写 Grok API Key。';
-    if (!allowPartialModels && settings.grokBaseUrl && !settings.grokModel) return '请填写 Grok 模型。';
-  }
-
+function validateGptSettings(settings, requireComplete) {
+  if (requireComplete && !settings.baseUrl) return '请填写 GPT Base URL。';
+  if (requireComplete && !settings.apiKey) return '请填写 GPT API Key。';
+  if (settings.baseUrl && !/^https?:\/\//.test(settings.baseUrl)) return 'GPT Base URL 必须以 http:// 或 https:// 开头。';
+  if (settings.apiKey && !settings.baseUrl) return '填写 GPT API Key 后，请同时填写 GPT Base URL。';
+  if (settings.baseUrl && !settings.apiKey) return '填写 GPT Base URL 后，请同时填写 GPT API Key。';
   return '';
 }
 

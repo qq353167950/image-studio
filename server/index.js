@@ -1,27 +1,44 @@
 import express from 'express';
-import { createHmac, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { startTunnel } from './tunnel.js';
+import { resolveImageSize, xaiImageSizeParams } from './image-size.js';
+import { hashPassword, verifyPassword } from './password.js';
+import { generateMagiusImage, isMagiusBaseUrl, magiusReferenceLimit } from './magius.js';
+import { downloadRemoteImage } from './remote-image.js';
+import { decodeDataImage, detectImageType, readImage, removeUnusedImages, saveImage } from './image-storage.js';
 
 const app = express();
 // 关闭 ETag，避免 GET API 返回 304 让前端拿到空 body 而解析失败（弹窗打不开）。
 app.set('etag', false);
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
 const port = process.env.SERVER_PORT || process.env.PORT || 3001;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const distDir = join(__dirname, '..', 'dist');
-const dataDir = join(__dirname, '..', 'data');
+const dataDir = process.env.DATA_DIR || join(__dirname, '..', 'data');
 const storePath = join(dataDir, 'store.json');
+const imageDir = join(dataDir, 'images');
 const modelConfigPath = join(__dirname, '..', 'config', 'models.json');
-const tokenSecret = process.env.APP_TOKEN_SECRET || 'image-studio-local-secret';
-const defaultAdminPassword = process.env.DEFAULT_ADMIN_PASSWORD || 'admin123';
+const tokenSecret = loadTokenSecret();
+const defaultAdminPassword = process.env.DEFAULT_ADMIN_PASSWORD || '';
+const maxRunningJobs = positiveInteger(process.env.MAX_RUNNING_JOBS, 2);
+const maxQueuedJobs = positiveInteger(process.env.MAX_QUEUED_JOBS, 64);
+const upstreamTimeoutMs = positiveInteger(process.env.UPSTREAM_TIMEOUT_MS, 300000);
+const magiusTimeoutMs = positiveInteger(process.env.UPSTREAM_TIMEOUT_MS, 310000);
 const maxInputImageLength = Number(process.env.MAX_INPUT_IMAGE_LENGTH || 1_400_000);
 const maxInputImagesTotalBytes = Number(process.env.MAX_INPUT_IMAGES_TOTAL_BYTES || 8 * 1024 * 1024);
 const historyRetentionDays = Number(process.env.HISTORY_RETENTION_DAYS || 60);
 const historyRetentionMs = historyRetentionDays * 24 * 60 * 60 * 1000;
-const runningJobs = new Map();
+const runningJobs = new Set();
 const jobSubscribers = new Map();
 const clientDiagnostics = [];
 
@@ -35,13 +52,6 @@ app.use('/api', (_req, res, next) => {
 
 const providers = loadModelConfig();
 
-const progressSteps = [
-  { progress: 12, message: '已接收任务，正在校验提示词' },
-  { progress: 28, message: '正在准备模型参数和参考图' },
-  { progress: 46, message: '模型已开始生成主体构图' },
-  { progress: 68, message: '正在细化画面细节和光影' },
-  { progress: 86, message: '正在保存图片和生成历史记录' }
-];
 const missingModelMessage = '请先完成模型配置，或联系管理员配置。';
 
 const store = loadStore();
@@ -52,7 +62,8 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/diagnostics/client', (req, res) => {
+app.post('/api/diagnostics/client', requireAuth, requireAdmin, (req, res) => {
+  if (JSON.stringify(req.body || {}).length > 4096) return res.status(413).json({ error: '诊断内容过长。' });
   const entry = {
     at: new Date().toISOString(),
     event: String(req.body?.event || 'unknown'),
@@ -61,16 +72,17 @@ app.post('/api/diagnostics/client', (req, res) => {
   };
   clientDiagnostics.push(entry);
   if (clientDiagnostics.length > 200) clientDiagnostics.splice(0, clientDiagnostics.length - 200);
-  console.log(`[client-diagnostic] ${entry.event} ${entry.path} ${JSON.stringify(entry.detail)}`);
   res.json({ ok: true });
 });
 
-app.get('/api/diagnostics/client', (_req, res) => {
+app.get('/api/diagnostics/client', requireAuth, requireAdmin, (_req, res) => {
   res.json({ events: clientDiagnostics.slice(-80) });
 });
 
-app.get('/api/models', (_req, res) => {
-  res.json({ providers: providers.map(publicProvider) });
+app.get('/api/models', (req, res) => {
+  const user = verifyToken(req.headers.authorization?.replace(/^Bearer /i, ''));
+  const settings = settingsForUser(user || {});
+  res.json({ providers: providers.map((provider) => publicProvider(provider, usesMagius(provider, settings))) });
 });
 
 app.post('/api/auth/login', (req, res) => {
@@ -79,7 +91,7 @@ app.post('/api/auth/login', (req, res) => {
   if (validationError) return res.status(400).json({ error: validationError });
 
   const existing = store.users.find((item) => item.username === credentials.username);
-  if (!existing || existing.password !== credentials.password) {
+  if (!verifyPassword(existing, credentials.password)) {
     return res.status(401).json({ error: '账号或密码不正确。' });
   }
 
@@ -117,13 +129,13 @@ app.put('/api/me/password', requireAuth, (req, res) => {
   const newPassword = stripSpaces(req.body?.newPassword);
 
   if (!currentPassword) return res.status(400).json({ error: '请输入当前密码。' });
-  if (req.user.password !== currentPassword) return res.status(401).json({ error: '当前密码不正确。' });
+  if (!verifyPassword(req.user, currentPassword)) return res.status(401).json({ error: '当前密码不正确。' });
 
   const validationError = validatePassword(newPassword);
   if (validationError) return res.status(400).json({ error: validationError });
   if (newPassword === currentPassword) return res.status(400).json({ error: '新密码不能和当前密码相同。' });
 
-  req.user.password = newPassword;
+  req.user.passwordHash = hashPassword(newPassword);
   req.user.passwordUpdatedAt = new Date().toISOString();
   saveStore();
 
@@ -135,7 +147,6 @@ app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
   const users = store.users.map((user) => ({
     id: user.id,
     username: user.username,
-    password: user.password,
     role: user.role,
     createdAt: user.createdAt || ''
   }));
@@ -143,7 +154,7 @@ app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
 });
 
 app.get('/api/settings', requireAuth, (req, res) => {
-  res.json({ settings: userOwnSettings(req.user) });
+  res.json({ settings: publicSettings(userOwnSettings(req.user)) });
 });
 
 app.put('/api/settings', requireAuth, (req, res) => {
@@ -156,7 +167,7 @@ app.put('/api/settings', requireAuth, (req, res) => {
   if (isMaskedSecret(normalized.grokApiKey)) normalized.grokApiKey = currentSettings.grokApiKey;
 
   req.user.settings = {
-    ...filledSettings(normalized),
+    ...filledSettings({ ...currentSettings, ...normalized }),
     updatedAt: new Date().toISOString()
   };
   saveStore();
@@ -165,7 +176,7 @@ app.put('/api/settings', requireAuth, (req, res) => {
 });
 
 app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {
-  res.json({ settings: adminDefaultSettings() });
+  res.json({ settings: publicSettings(adminDefaultSettings()) });
 });
 
 app.put('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
@@ -189,14 +200,14 @@ app.put('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
 
 app.post('/api/settings/models', requireAuth, async (req, res) => {
   const { providerId, mode } = req.body ?? {};
-  const provider = providers.find((item) => item.id === providerId) || providers[0];
+  const provider = providerId ? providers.find((item) => item.id === providerId) : providers[0];
 
   if (!provider) return res.status(400).json({ error: '当前没有可用模型配置。' });
 
   try {
     const baseSettings = mode === 'admin' && req.user.role === 'admin' ? adminDefaultSettings() : userOwnSettings(req.user);
     const settings = mergeDraftSettings(baseSettings, req.body?.settings);
-    const apiKey = provider.id === 'grok' ? resolvedValue(settings.grokApiKey, '', process.env[provider.apiKeyEnv]) : resolvedValue(settings.apiKey, '', process.env[provider.apiKeyEnv]);
+    const apiKey = provider.id === 'grok' ? settings.grokApiKey : settings.apiKey;
     const baseUrl = provider.id === 'grok' ? resolvedValue(settings.grokBaseUrl, '', '') : resolvedValue(settings.baseUrl, '', '');
 
     if (!baseUrl) {
@@ -213,6 +224,8 @@ app.post('/api/settings/models', requireAuth, async (req, res) => {
 
     const response = await fetch(routeFromBaseUrl(baseUrl, '/v1/models'), {
       method: 'GET',
+      signal: AbortSignal.timeout(15000),
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json'
@@ -236,7 +249,7 @@ app.post('/api/settings/models', requireAuth, async (req, res) => {
 });
 
 app.get('/api/jobs', requireAuth, (req, res) => {
-  const jobs = visibleJobs(req.user)
+  const jobs = [...visibleJobs(req.user)]
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
     .map((job) => publicJob(job, req.user));
   res.json({ jobs });
@@ -312,14 +325,20 @@ app.get('/api/jobs/:id', requireAuth, (req, res) => {
   res.json({ job: publicJob(job, req.user) });
 });
 
-app.get('/api/jobs/:id/image', requireAuth, (req, res) => {
+app.get('/api/jobs/:id/image', requireAuth, async (req, res) => {
   const job = store.jobs.find((item) => item.id === req.params.id);
 
-  if (!job || !canViewJob(req.user, job) || !job.imageUrl) {
+  if (!job || !canViewJob(req.user, job) || !(job.imageKey || job.imageUrl)) {
     return res.status(404).json({ error: '图片不存在。' });
   }
 
-  sendDataImage(res, job.imageUrl);
+  try {
+    if (job.imageKey) return sendStoredImage(res, readImage(imageDir, job.imageKey));
+    if (job.imageUrl.startsWith('data:')) return sendDataImage(res, job.imageUrl);
+    return sendStoredImage(res, await readRemoteImage(job.imageUrl));
+  } catch {
+    return res.status(502).json({ error: '上游图片暂不可用，链接可能已过期。' });
+  }
 });
 
 app.get('/api/jobs/:id/references/:refId', requireAuth, (req, res) => {
@@ -329,12 +348,17 @@ app.get('/api/jobs/:id/references/:refId', requireAuth, (req, res) => {
     return res.status(404).json({ error: '参考图不存在。' });
   }
 
-  const reference = normalizeInputImages(job.inputImages, job.inputImage).find((image) => image.id === req.params.refId);
-  if (!reference?.dataUrl) {
+  const reference = normalizeInputImages(job.inputImages, job.inputImage, true).find((image) => image.id === req.params.refId);
+  if (!reference) {
     return res.status(404).json({ error: '参考图不存在。' });
   }
 
-  sendDataImage(res, reference.dataUrl);
+  try {
+    if (reference.imageKey) return sendStoredImage(res, readImage(imageDir, reference.imageKey));
+    return sendDataImage(res, reference.dataUrl);
+  } catch {
+    return res.status(404).json({ error: '参考图不存在。' });
+  }
 });
 
 app.delete('/api/jobs/:id', requireAuth, (req, res) => {
@@ -348,6 +372,9 @@ app.delete('/api/jobs/:id', requireAuth, (req, res) => {
   if (req.user.role === 'admin') {
     store.jobs.splice(jobIndex, 1);
     saveStore();
+    removeUnusedImages(imageDir, [job], store.jobs);
+    for (const subscriber of jobSubscribers.get(job.id) || []) subscriber.end();
+    jobSubscribers.delete(job.id);
     return res.json({ deleted: true, mode: 'removed' });
   }
 
@@ -411,17 +438,16 @@ app.post('/api/generate', requireAuth, (req, res) => {
 function createJobBatch(user, payload) {
   pruneExpiredJobs();
 
-  const { prompt, providerId, ratio, style, inputImage } = payload;
+  const { prompt, providerId, style, inputImage } = payload;
   const inputImages = normalizeInputImages(payload.inputImages, inputImage);
   const requestedType = payload.generationType === 'image-to-image' ? 'image-to-image' : 'text-to-image';
   const method = normalizeGenerationMethod(payload.method);
-  const size = String(payload.size || ratio || 'auto');
 
   if (!prompt || typeof prompt !== 'string' || prompt.trim().length < 4) {
     return { error: '请输入至少 4 个字符的提示词。' };
   }
 
-  const provider = providers.find((item) => item.id === providerId) || providers[0];
+  const provider = providerId ? providers.find((item) => item.id === providerId) : providers[0];
   const generationType = requestedType;
 
   if (!provider) {
@@ -448,6 +474,16 @@ function createJobBatch(user, payload) {
     return { error: '请选择参考图后再生成图生图。' };
   }
 
+  const settings = settingsForUser(user);
+  const magius = usesMagius(provider, settings);
+  if (magius && generationType === 'text-to-image' && ['responses', 'chat'].includes(method)) {
+    return { error: 'Magius 文生图请选择自动或 Images 调用方式。' };
+  }
+  const referenceLimit = magius ? magiusReferenceLimit : 16;
+  if (Array.isArray(payload.inputImages) && payload.inputImages.length > referenceLimit) {
+    return { error: '最多上传 ' + referenceLimit + ' 张参考图。' };
+  }
+
   if (inputImages.some((image) => String(image.dataUrl || image).length > maxInputImageLength)) {
     return { error: '参考图仍然过大，请压缩后再上传。' };
   }
@@ -457,15 +493,29 @@ function createJobBatch(user, payload) {
     return { error: `参考图总大小不能超过 ${formatBytes(maxInputImagesTotalBytes)}，请删除部分参考图后再提交。` };
   }
 
-  if (inputImages.length > 16) {
-    return { error: '最多上传 16 张参考图。' };
+  if (inputImages.some(({ dataUrl }) => !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/i.test(dataUrl))) {
+    return { error: '参考图需为有效的 PNG、JPEG 或 WebP 图片。' };
   }
-
-  const settingsError = validateJobModelSettings({ user, provider, generationType, method });
+  let dimensions;
+  try {
+    dimensions = resolveImageSize(payload, { ...provider, magius }, generationType, inputImages[0]);
+  } catch (error) {
+    return { error: error.message };
+  }
+  const settingsError = validateJobModelSettings({ settings, provider, generationType, method });
   if (settingsError) return { error: settingsError };
 
   // 同一提示词可一次生成 1-4 张：每张一个独立任务，共享 batchId 便于前端按批展示。
   const imageCount = Math.min(4, Math.max(1, Number.parseInt(payload.imageCount, 10) || 1));
+  if (store.jobs.filter((job) => job.status === 'queued').length + imageCount > maxQueuedJobs) {
+    return { error: '当前待处理任务较多，请稍后重试。' };
+  }
+  let storedReferences;
+  try {
+    storedReferences = generationType === 'image-to-image' ? persistReferences(inputImages) : [];
+  } catch (error) {
+    return { error: error.message };
+  }
   const batchId = randomUUID();
   const createdAt = new Date().toISOString();
   const jobs = [];
@@ -483,12 +533,10 @@ function createJobBatch(user, payload) {
       providerName: provider.name,
       generationType,
       method: generationType === 'image-to-image' ? 'edits' : method,
-      ratio: ratio || '1:1',
-      size,
+      ...dimensions,
       style: style || '',
-      inputImages: generationType === 'image-to-image' ? inputImages : [],
-      inputImage: generationType === 'image-to-image' ? inputImages[0]?.dataUrl || '' : '',
-      imageUrl: '',
+      inputImages: storedReferences,
+      imageKey: '',
       status: 'queued',
       progress: 4,
       progressMessage: '任务已创建，等待开始生成',
@@ -503,42 +551,64 @@ function createJobBatch(user, payload) {
   }
 
   saveStore();
-  for (const job of jobs) {
-    startGeneration(job.id);
-  }
+  setImmediate(pumpQueue);
 
   return { jobs };
 }
 
+function persistReferences(images) {
+  const decoded = images.map(({ dataUrl }) => decodeDataImage(dataUrl));
+  if (decoded.some(({ mimeType }) => !['image/png', 'image/jpeg', 'image/webp'].includes(mimeType))) {
+    throw new Error('参考图需为 PNG、JPEG 或 WebP 图片。');
+  }
+  return images.map(({ dataUrl, ...metadata }, index) => ({
+    ...metadata,
+    id: randomUUID(),
+    imageKey: saveImage(imageDir, decoded[index].data)
+  }));
+}
+
+function positiveInteger(value, fallback) {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function loadTokenSecret() {
+  if (process.env.APP_TOKEN_SECRET) return process.env.APP_TOKEN_SECRET;
+  mkdirSync(dataDir, { recursive: true });
+  const path = join(dataDir, 'token-secret');
+  if (!existsSync(path)) writeFileSync(path, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
+  const secret = readFileSync(path, 'utf8').trim();
+  if (!secret) throw new Error('登录签名密钥文件为空，请从备份恢复。');
+  return secret;
+}
+
 function loadStore() {
   mkdirSync(dataDir, { recursive: true });
-
-  if (!existsSync(storePath)) {
-    const initialStore = {
-      users: [
-        {
-          id: 'admin',
-          username: 'admin',
-          password: defaultAdminPassword,
-          role: 'admin',
-          createdAt: new Date().toISOString()
-        }
-      ],
-      jobs: [],
-      settings: {}
-    };
-    writeFileSync(storePath, JSON.stringify(initialStore, null, 2));
-    return initialStore;
+  const existing = existsSync(storePath);
+  const current = existing ? JSON.parse(readFileSync(storePath, 'utf8')) : { users: [], jobs: [], settings: {} };
+  let changed = !existing;
+  for (const user of current.users) {
+    if (typeof user.password !== 'string') continue;
+    const replaceDefault = user.username === 'admin' && user.password === 'admin123';
+    if (replaceDefault) validateInitialPassword();
+    user.passwordHash = hashPassword(replaceDefault ? defaultAdminPassword : user.password);
+    delete user.password;
+    changed = true;
   }
-
-  const existingStore = JSON.parse(readFileSync(storePath, 'utf8'));
-  const admin = existingStore.users?.find((user) => user.username === 'admin');
-  if (admin && admin.password.length < 6) {
-    admin.password = defaultAdminPassword;
-    admin.passwordMigratedAt = new Date().toISOString();
-    writeFileSync(storePath, JSON.stringify(existingStore, null, 2));
+  if (!current.users.some((user) => user.username === 'admin')) {
+    validateInitialPassword();
+    current.users.push({ id: 'admin', username: 'admin', passwordHash: hashPassword(defaultAdminPassword), role: 'admin', createdAt: new Date().toISOString() });
+    changed = true;
   }
-  return existingStore;
+  if (changed) writeStore(current);
+  return current;
+}
+
+function validateInitialPassword() {
+  if (validatePassword(defaultAdminPassword) || defaultAdminPassword.length < 12) {
+    throw new Error('首次启动或替换旧默认密码时，请设置 12～20 位的 DEFAULT_ADMIN_PASSWORD。');
+  }
 }
 
 function loadModelConfig() {
@@ -550,7 +620,7 @@ function loadModelConfig() {
   return (config.models || []).filter((model) => model.id && model.name && model.defaultBaseUrl);
 }
 
-function publicProvider(provider) {
+function publicProvider(provider, magius) {
   return {
     id: provider.id,
     name: provider.name,
@@ -558,8 +628,10 @@ function publicProvider(provider) {
     modeLabel: provider.modeLabel,
     supportsTextToImage: Boolean(provider.supportsTextToImage),
     supportsImageToImage: Boolean(provider.supportsImageToImage),
-    supportsResponses: Boolean(provider.supportsResponses),
-    supportsChatCompletions: Boolean(provider.supportsChatCompletions),
+    supportsResponses: !magius && Boolean(provider.supportsResponses),
+    supportsChatCompletions: !magius && Boolean(provider.supportsChatCompletions),
+    magius,
+    maxReferenceImages: magius ? magiusReferenceLimit : 16,
     defaultBaseUrl: provider.defaultBaseUrl,
     defaultGenerationModel: provider.defaultGenerationModel,
     defaultEditModel: provider.defaultEditModel,
@@ -569,12 +641,18 @@ function publicProvider(provider) {
 }
 
 function saveStore() {
-  writeFileSync(storePath, JSON.stringify(store, null, 2));
+  writeStore(store);
+}
+
+function writeStore(value) {
+  const temp = storePath + '.tmp';
+  writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
+  renameSync(temp, storePath);
 }
 
 function pruneExpiredJobs() {
   const cutoff = Date.now() - historyRetentionMs;
-  const initialCount = store.jobs.length;
+  const previous = store.jobs;
   store.jobs = store.jobs.filter((job) => {
     if (job.status === 'queued' || job.status === 'running') return true;
     const dateValue = job.completedAt || job.createdAt;
@@ -583,8 +661,10 @@ function pruneExpiredJobs() {
     return timestamp >= cutoff;
   });
 
-  if (store.jobs.length !== initialCount) {
+  if (store.jobs.length !== previous.length) {
     saveStore();
+    const kept = new Set(store.jobs);
+    removeUnusedImages(imageDir, previous.filter((job) => !kept.has(job)), store.jobs);
   }
 }
 
@@ -595,19 +675,21 @@ function normalizeCredentials(payload) {
   };
 }
 
-function normalizeInputImages(inputImages, legacyInputImage) {
+function normalizeInputImages(inputImages, legacyInputImage, stored = false) {
   const source = Array.isArray(inputImages) ? inputImages : legacyInputImage ? [{ dataUrl: legacyInputImage }] : [];
   return source.slice(0, 16).map((image, index) => {
-    if (typeof image === 'string') return { id: randomUUID(), dataUrl: image, name: `参考图 ${index + 1}` };
+    if (!image) return {};
+    if (typeof image === 'string') return { id: 'reference-' + index, dataUrl: image, name: `参考图 ${index + 1}` };
     return {
-      id: String(image.id || randomUUID()),
+      id: String(image.id || 'reference-' + index),
       dataUrl: String(image.dataUrl || ''),
+      imageKey: stored ? String(image.imageKey || '') : '',
       name: String(image.name || `参考图 ${index + 1}`),
       width: Number(image.width || 0),
       height: Number(image.height || 0),
       bytes: Number(image.bytes || 0)
     };
-  }).filter((image) => image.dataUrl);
+  }).filter((image) => image.dataUrl || image.imageKey);
 }
 
 function stripSpaces(value) {
@@ -643,7 +725,7 @@ function createUser(username, password) {
   const user = {
     id: randomUUID(),
     username,
-    password,
+    passwordHash: hashPassword(password),
     role: username === 'admin' ? 'admin' : 'user',
     createdAt: new Date().toISOString(),
     settings: {}
@@ -661,11 +743,22 @@ function publicUser(user) {
 }
 
 function settingsForUser(user) {
-  return {
-    ...environmentDefaultSettings(),
-    ...adminDefaultSettings(),
-    ...filledSettings(user.settings || {})
-  };
+  const shared = { ...filledSettings(environmentDefaultSettings()), ...filledSettings(adminDefaultSettings()) };
+  const own = filledSettings(user.settings || {});
+  const effective = { ...shared, ...own };
+  for (const provider of providers) {
+    const grok = provider.provider === 'xai';
+    const [urlKey, key] = grok ? ['grokBaseUrl', 'grokApiKey'] : ['baseUrl', 'apiKey'];
+    const sharedUrl = shared[urlKey] || provider.defaultBaseUrl;
+    if (own[urlKey] && own[urlKey].replace(/\/+$/, '') !== sharedUrl.replace(/\/+$/, '')) {
+      effective[key] = own[key] || '';
+      const models = grok ? ['grokModel'] : ['generationModel', 'editModel', 'responsesModel', 'chatModel'];
+      for (const model of models) effective[model] = own[model] || '';
+    } else {
+      effective[key] = own[key] || shared[key] || process.env[provider.apiKeyEnv] || '';
+    }
+  }
+  return effective;
 }
 
 function userOwnSettings(user) {
@@ -759,20 +852,21 @@ function normalizeGenerationMethod(value) {
   return 'generations';
 }
 
-function validateJobModelSettings({ user, provider, generationType, method }) {
-  const settings = settingsForUser(user);
+function validateJobModelSettings({ settings, provider, generationType, method }) {
+  if (provider.provider === 'openai' && !settings.apiKey) return missingModelMessage;
+  if (provider.provider === 'xai' && !settings.grokApiKey) return missingModelMessage;
   const configured = (value) => String(value || '').trim();
 
   if (provider.provider === 'xai') {
-    return configured(settings.grokModel)
+    return configured(settings.grokModel || provider.defaultGenerationModel)
       ? ''
       : missingModelMessage;
   }
 
-  if (provider.provider !== 'openai') return '';
+  if (provider.provider !== 'openai') return '当前模型提供商不受支持。';
 
   if (generationType === 'image-to-image') {
-    const editModel = configured(settings.editModel) || configured(settings.generationModel);
+    const editModel = configured(settings.editModel || settings.generationModel || provider.defaultEditModel);
     return editModel ? '' : missingModelMessage;
   }
 
@@ -789,14 +883,12 @@ function validateJobModelSettings({ user, provider, generationType, method }) {
   }
 
   if (method === 'generations') {
-    return configured(settings.generationModel)
+    return configured(settings.generationModel || provider.defaultGenerationModel)
       ? ''
       : missingModelMessage;
   }
 
-  return configured(settings.generationModel)
-    || configured(settings.responsesModel)
-    || configured(settings.chatModel)
+  return configured(settings.generationModel || settings.responsesModel || settings.chatModel || provider.defaultGenerationModel)
     ? ''
     : missingModelMessage;
 }
@@ -815,7 +907,7 @@ function parseJsonBody(text) {
 
 function passwordFingerprint(user) {
   // 密码指纹：绑定 token 与签发时的密码，密码修改后所有旧 token 自动失效。
-  return createHmac('sha256', tokenSecret).update(String(user.password || '')).digest('base64url').slice(0, 16);
+  return createHmac('sha256', tokenSecret).update(user.passwordHash).digest('base64url').slice(0, 16);
 }
 
 function createToken(user) {
@@ -825,13 +917,14 @@ function createToken(user) {
 }
 
 function verifyToken(token) {
-  const [payload, signature] = String(token || '').split('.');
-  if (!payload || !signature) return null;
+  const [payload, signature, extra] = String(token || '').split('.');
+  if (!payload || !signature || extra !== undefined) return null;
 
   const expected = createHmac('sha256', tokenSecret).update(payload).digest('base64url');
-  if (signature !== expected) return null;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(signature) || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
 
-  const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  const parsed = parseJsonBody(Buffer.from(payload, 'base64url').toString('utf8'));
+  if (!parsed?.id) return null;
   const user = store.users.find((item) => item.id === parsed.id) || null;
   if (!user) return null;
   // 旧版 token 无 pwd 字段或密码已修改 → 一律视为失效，要求重新登录。
@@ -840,7 +933,7 @@ function verifyToken(token) {
 }
 
 function requireAuth(req, res, next) {
-  const token = req.headers.authorization?.replace('Bearer ', '') || req.query.token;
+  const token = req.headers.authorization?.replace(/^Bearer /i, '');
   const user = verifyToken(token);
 
   if (!user) {
@@ -885,7 +978,7 @@ function visibleJobs(user) {
 }
 
 function canViewJob(user, job) {
-  return user.role === 'admin' || job.userId === user.id;
+  return user.role === 'admin' || (job.userId === user.id && !job.hiddenForUserIds?.includes(user.id));
 }
 
 function publicJob(job, user) {
@@ -902,11 +995,12 @@ function publicJob(job, user) {
     generationType: job.generationType,
     method: job.method || 'generations',
     ratio: job.ratio,
+    resolution: job.resolution,
     size: job.size || job.ratio,
     style: job.style,
     warning: job.warning || '',
-    imageUrl: job.imageUrl ? `/api/jobs/${job.id}/image` : '',
-    inputImages: job.generationType === 'image-to-image' ? normalizeInputImages(job.inputImages, job.inputImage).map((image) => ({
+    imageUrl: (job.imageKey || job.imageUrl) ? `/api/jobs/${job.id}/image` : '',
+    inputImages: job.generationType === 'image-to-image' ? normalizeInputImages(job.inputImages, job.inputImage, true).map((image) => ({
       id: image.id,
       dataUrl: `/api/jobs/${job.id}/references/${image.id}`,
       name: image.name,
@@ -925,72 +1019,80 @@ function publicJob(job, user) {
 }
 
 function resumeRunningJobs() {
+  // 运行中的请求可能已被上游接单，重启后不自动重复提交。
+  const interrupted = store.jobs.filter((job) => job.status === 'running');
+  for (const job of interrupted) {
+    job.status = 'failed';
+    job.error = '服务在生成期间重启，请手动重新提交。';
+    job.progressMessage = '生成中断';
+    job.updatedAt = new Date().toISOString();
+  }
+  if (interrupted.length) saveStore();
+  setImmediate(pumpQueue);
+}
+
+function pumpQueue() {
   for (const job of store.jobs) {
-    if (job.status === 'queued' || job.status === 'running') {
-      startGeneration(job.id);
+    if (runningJobs.size >= maxRunningJobs) break;
+    if (job.status === 'queued') void runGeneration(job).catch((error) => console.error('任务状态写入失败', error.message));
+  }
+}
+
+// Windows 上其他程序正在读文件时，替换操作可能暂时失败。每次重试写入最新状态。
+async function saveJobState() {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return saveStore();
+    } catch (error) {
+      if (attempt >= 3 || !['EPERM', 'EBUSY'].includes(error.code)) throw error;
+      await delay(25 * (attempt + 1));
     }
   }
 }
 
-function startGeneration(jobId) {
-  if (runningJobs.has(jobId)) return;
-
-  const job = store.jobs.find((item) => item.id === jobId);
-  if (!job) return;
-
-  job.status = 'running';
-  job.updatedAt = new Date().toISOString();
-  saveStore();
-  notifyJob(job);
-
-  let stepIndex = 0;
-  const timer = setInterval(async () => {
-    const current = store.jobs.find((item) => item.id === jobId);
-
-    if (!current || current.status !== 'running') {
-      clearInterval(timer);
-      runningJobs.delete(jobId);
-      return;
-    }
-
-    const step = progressSteps[stepIndex];
-    if (step) {
-      current.progress = step.progress;
-      current.progressMessage = step.message;
-      current.updatedAt = new Date().toISOString();
-      saveStore();
-      notifyJob(current);
-      stepIndex += 1;
-      return;
-    }
-
-    clearInterval(timer);
-    runningJobs.delete(jobId);
-
+async function runGeneration(job) {
+  runningJobs.add(job.id);
+  try {
+    job.status = 'running';
+    job.progress = 15;
+    job.progressMessage = '正在请求模型生成图片';
+    job.updatedAt = new Date().toISOString();
+    await saveJobState();
+    if (!store.jobs.includes(job)) return;
+    notifyJob(job);
     try {
-      const result = await generateImage(current);
-      const imageUrl = typeof result === 'string' ? result : result.imageUrl;
-      current.imageUrl = imageUrl;
-      current.warning = typeof result === 'object' ? result.warning || '' : current.warning || '';
-      current.status = 'completed';
-      current.progress = 100;
-      current.progressMessage = '图片生成完成';
-      current.completedAt = new Date().toISOString();
-      current.updatedAt = new Date().toISOString();
-      pruneExpiredJobs();
-      saveStore();
-      notifyJob(current);
+      const source = await generateImage(job);
+      if (!store.jobs.includes(job)) return;
+      const { data } = source.startsWith('data:') ? decodeDataImage(source) : await readRemoteImage(source);
+      if (data.length > 32 * 1024 * 1024) throw new Error('上游图片超过 32 MB。');
+      if (!store.jobs.includes(job)) return;
+      job.imageKey = saveImage(imageDir, data);
+      delete job.imageUrl;
+      job.status = 'completed';
+      job.progress = 100;
+      job.progressMessage = '图片生成完成';
+      job.completedAt = new Date().toISOString();
     } catch (error) {
-      current.status = 'failed';
-      current.progressMessage = '生成失败';
-      current.error = error.message;
-      current.updatedAt = new Date().toISOString();
-      saveStore();
-      notifyJob(current);
+      if (!store.jobs.includes(job)) return;
+      job.status = 'failed';
+      job.progressMessage = '生成失败';
+      job.error = ['TimeoutError', 'AbortError'].includes(error.name) ? '上游请求超时，请稍后重试。' : error.message;
     }
-  }, 1100);
-
-  runningJobs.set(jobId, timer);
+    job.updatedAt = new Date().toISOString();
+    await saveJobState();
+    if (!store.jobs.includes(job)) return;
+    notifyJob(job);
+  } catch (error) {
+    if (job.status === 'running') {
+      job.status = 'failed';
+      job.error = '任务状态写入失败，未向上游提交。';
+    }
+    if (store.jobs.includes(job)) notifyJob(job);
+    throw error;
+  } finally {
+    runningJobs.delete(job.id);
+    setImmediate(pumpQueue);
+  }
 }
 
 async function generateImage(job) {
@@ -999,16 +1101,27 @@ async function generateImage(job) {
   if (provider?.provider === 'openai') return generateOpenAiImage(job, provider, settingsForUser(user || {}));
   if (provider?.provider === 'xai') return generateXaiImage(job, provider, settingsForUser(user || {}));
 
-  return createGeneratedSvg(job);
+  throw new Error('当前模型提供商不受支持。');
+}
+
+function usesMagius(provider, settings) {
+  return provider.provider === 'openai' && isMagiusBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL));
 }
 
 async function generateOpenAiImage(job, provider, settings) {
-  const apiKey = resolvedValue(settings.apiKey, '', process.env[provider.apiKeyEnv]);
+  const apiKey = settings.apiKey;
 
   if (!apiKey) throw new Error(missingModelMessage);
 
   if (job.generationType === 'image-to-image') {
     return generateOpenAiImageEdit(job, provider, settings, apiKey);
+  }
+
+  if (usesMagius(provider, settings)) {
+    if (['responses', 'chat'].includes(job.method)) throw new Error('Magius 文生图请选择自动或 Images 调用方式。');
+    const model = resolvedValue(settings.generationModel, provider.defaultGenerationModel, process.env.DEFAULT_GPT_IMAGE_MODEL);
+    assertModel(model, 'Images 模型');
+    return generateMagiusImage({ model, prompt: job.prompt, size: sizeForJob(job) }, apiKey, magiusTimeoutMs);
   }
 
   const method = resolveOpenAiTextMethod(job, provider, settings);
@@ -1025,11 +1138,11 @@ async function generateOpenAiImage(job, provider, settings) {
     model: resolvedValue(settings.generationModel, provider.defaultGenerationModel, process.env.DEFAULT_GPT_IMAGE_MODEL),
     prompt: job.prompt,
     size: sizeForJob(job),
-    response_format: provider.responseFormat || 'b64_json'
+    ...imageResponseFormat(settings, provider)
   };
 
   for (const [key, value] of Object.entries(provider.extraPayload || {})) {
-    payload[key] = value;
+    if (!Object.hasOwn(payload, key)) payload[key] = value;
   }
 
   assertModel(payload.model, 'Images 模型');
@@ -1037,6 +1150,8 @@ async function generateOpenAiImage(job, provider, settings) {
   const endpoint = routeFromBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL), '/v1/images/generations');
   const response = await fetch(endpoint, {
     method: 'POST',
+    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json'
@@ -1044,69 +1159,42 @@ async function generateOpenAiImage(job, provider, settings) {
     body: JSON.stringify(payload)
   });
 
-  const data = await response.json();
-  if (!response.ok) {
-    return retryWithoutSizeIfNeeded({
-      responseData: data,
-      provider,
-      endpoint,
-      apiKey,
-      payload,
-      errorMessage: data.error?.message || `${provider.name} 图片生成失败。`
-    });
-  }
-
-  return extractImageUrl(data);
+  return readImageResponse(response, provider);
 }
 
 async function generateOpenAiImageEdit(job, provider, settings, apiKey) {
-  const inputImages = normalizeInputImages(job.inputImages, job.inputImage);
+  const inputImages = normalizeInputImages(job.inputImages, job.inputImage, true);
+  const magius = usesMagius(provider, settings);
+  if (magius && inputImages.length > magiusReferenceLimit) throw new Error('Magius 最多上传 4 张参考图。');
   const formData = new FormData();
-  const model = resolvedValue(settings.editModel, provider.defaultEditModel || settings.generationModel || provider.defaultGenerationModel, process.env.DEFAULT_GPT_EDIT_MODEL);
+  const model = resolvedValue(settings.editModel, settings.generationModel || provider.defaultEditModel || provider.defaultGenerationModel, process.env.DEFAULT_GPT_EDIT_MODEL);
 
   assertModel(model, 'Edits 模型');
   formData.append('model', model);
   formData.append('prompt', job.prompt);
-  formData.append('size', sizeForJob(job));
-  formData.append('response_format', provider.responseFormat || 'b64_json');
+  formData.append('size', magius && job.ratio === 'original' ? 'auto' : sizeForJob(job));
+  const format = magius ? 'url' : imageResponseFormat(settings, provider).response_format;
+  if (format) formData.append('response_format', format);
   inputImages.forEach((image, index) => {
-    const imageFile = dataUrlToFile(image.dataUrl, image.name || `reference-${index + 1}.jpg`);
-    formData.append('image[]', imageFile.blob, imageFile.filename);
+    const { data, mimeType } = image.imageKey ? readImage(imageDir, image.imageKey) : decodeDataImage(image.dataUrl);
+    formData.append(magius ? 'image' : 'image[]', new Blob([data], { type: mimeType }), image.name || 'reference-' + (index + 1) + '.jpg');
   });
 
-  for (const [key, value] of Object.entries(provider.extraPayload || {})) {
-    formData.append(key, value);
+  for (const [key, value] of Object.entries(magius ? {} : provider.extraPayload || {})) {
+    if (!formData.has(key)) formData.append(key, value);
   }
 
   const response = await fetch(routeFromBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL), '/v1/images/edits'), {
     method: 'POST',
+    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`
     },
     body: formData
   });
 
-  const data = await response.json();
-  if (!response.ok) {
-    const message = data.error?.message || `${provider.name} 图片编辑失败。`;
-    if (isSizeError(message)) {
-      formData.set('size', 'auto');
-      const retryResponse = await fetch(routeFromBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL), '/v1/images/edits'), {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${apiKey}` },
-        body: formData
-      });
-      const retryData = await retryResponse.json();
-      if (!retryResponse.ok) throw new Error(retryData.error?.message || message);
-      return {
-        imageUrl: extractImageUrl(retryData),
-        warning: '所选分辨率当前接口不支持，已自动使用默认分辨率生成。'
-      };
-    }
-    throw new Error(message);
-  }
-
-  return extractImageUrl(data);
+  return readImageResponse(response, provider);
 }
 
 async function generateOpenAiResponsesImage(job, provider, settings, apiKey) {
@@ -1119,6 +1207,7 @@ async function generateOpenAiResponsesImage(job, provider, settings, apiKey) {
     tools: [
       {
         type: 'image_generation',
+        model: resolvedValue(settings.generationModel, provider.defaultGenerationModel),
         size: sizeForJob(job),
         quality: 'auto',
         background: 'auto',
@@ -1134,6 +1223,8 @@ async function generateOpenAiResponsesImage(job, provider, settings, apiKey) {
   const endpoint = routeFromBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL), '/v1/responses');
   const response = await fetch(endpoint, {
     method: 'POST',
+    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json'
@@ -1141,19 +1232,7 @@ async function generateOpenAiResponsesImage(job, provider, settings, apiKey) {
     body: JSON.stringify(payload)
   });
 
-  const data = await response.json();
-  if (!response.ok) {
-    return retryToolWithoutSizeIfNeeded({
-      responseData: data,
-      provider,
-      endpoint,
-      apiKey,
-      payload,
-      errorMessage: data.error?.message || `${provider.name} Responses 生图失败。`
-    });
-  }
-
-  return extractImageUrl(data);
+  return readImageResponse(response, provider);
 }
 
 async function generateOpenAiChatImage(job, provider, settings, apiKey) {
@@ -1171,6 +1250,7 @@ async function generateOpenAiChatImage(job, provider, settings, apiKey) {
     tools: [
       {
         type: 'image_generation',
+        model: resolvedValue(settings.generationModel, provider.defaultGenerationModel),
         size: sizeForJob(job),
         quality: 'auto',
         background: 'auto',
@@ -1185,6 +1265,8 @@ async function generateOpenAiChatImage(job, provider, settings, apiKey) {
   const endpoint = routeFromBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL), '/v1/chat/completions');
   const response = await fetch(endpoint, {
     method: 'POST',
+    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json'
@@ -1192,23 +1274,11 @@ async function generateOpenAiChatImage(job, provider, settings, apiKey) {
     body: JSON.stringify(payload)
   });
 
-  const data = await response.json();
-  if (!response.ok) {
-    return retryToolWithoutSizeIfNeeded({
-      responseData: data,
-      provider,
-      endpoint,
-      apiKey,
-      payload,
-      errorMessage: data.error?.message || `${provider.name} Chat 生图失败。`
-    });
-  }
-
-  return extractImageUrl(data);
+  return readImageResponse(response, provider);
 }
 
 async function generateXaiImage(job, provider, settings) {
-  const apiKey = resolvedValue(settings.grokApiKey, '', process.env[provider.apiKeyEnv]);
+  const apiKey = settings.grokApiKey;
 
   if (!apiKey) throw new Error(missingModelMessage);
 
@@ -1233,6 +1303,8 @@ async function generateXaiImage(job, provider, settings) {
   const endpoint = routeFromBaseUrl(resolvedValue(settings.grokBaseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GROK_BASE_URL), '/v1/images/generations');
   const response = await fetch(endpoint, {
     method: 'POST',
+    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json'
@@ -1240,45 +1312,19 @@ async function generateXaiImage(job, provider, settings) {
     body: JSON.stringify(payload)
   });
 
-  const bodyText = await response.text();
-  const data = parseJsonBody(bodyText);
-  if (!response.ok) {
-    if (response.status >= 500) {
-      return retryXaiWithMinimalPayload({ endpoint, apiKey, payload, provider, response, data });
-    }
-    throw new Error(formatProviderError(provider.name, response, data, bodyText));
-  }
-
-  return extractImageUrl(data);
+  return readImageResponse(response, provider);
 }
 
-async function retryXaiWithMinimalPayload({ endpoint, apiKey, payload, provider, response, data }) {
-  const retryPayload = {
-    model: payload.model,
-    prompt: payload.prompt,
-    aspect_ratio: 'auto',
-    response_format: payload.response_format || provider.responseFormat || 'b64_json'
-  };
+function imageResponseFormat(settings, provider) {
+  const baseUrl = resolvedValue(settings.baseUrl, provider.defaultBaseUrl);
+  return new URL(baseUrl).hostname === 'api.openai.com' ? {} : { response_format: provider.responseFormat || 'b64_json' };
+}
 
-  const retryResponse = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(retryPayload)
-  });
-  const retryText = await retryResponse.text();
-  const retryData = parseJsonBody(retryText);
-
-  if (!retryResponse.ok) {
-    throw new Error(formatProviderError(provider.name, retryResponse, retryData, retryText, data?.error?.message || response.statusText));
-  }
-
-  return {
-    imageUrl: extractImageUrl(retryData),
-    warning: 'Grok 接口对当前参数返回服务端错误，已自动使用默认比例重试生成。'
-  };
+async function readImageResponse(response, provider) {
+  const body = await response.text();
+  const data = parseJsonBody(body);
+  if (!response.ok) throw new Error(formatProviderError(provider.name, response, data, body));
+  return extractImageUrl(data);
 }
 
 function formatProviderError(providerName, response, data, bodyText, fallback = '') {
@@ -1358,9 +1404,10 @@ function routeFromBaseUrl(baseUrl, route) {
 
 function resolveOpenAiTextMethod(job, provider, settings) {
   if (job.method && job.method !== 'auto') return job.method;
-  if (resolvedValue(settings.generationModel, provider.defaultGenerationModel, process.env.DEFAULT_GPT_IMAGE_MODEL)) return 'generations';
-  if (resolvedValue(settings.responsesModel, provider.defaultResponsesModel, process.env.DEFAULT_GPT_RESPONSES_MODEL)) return 'responses';
-  if (resolvedValue(settings.chatModel, provider.defaultChatModel, process.env.DEFAULT_GPT_CHAT_MODEL)) return 'chat';
+  if (provider.supportsTextToImage && settings.generationModel) return 'generations';
+  if (provider.supportsResponses && settings.responsesModel) return 'responses';
+  if (provider.supportsChatCompletions && settings.chatModel) return 'chat';
+  if (provider.defaultGenerationModel) return 'generations';
   throw new Error(missingModelMessage);
 }
 
@@ -1368,75 +1415,23 @@ function assertModel(model, label) {
   if (!model) throw new Error(missingModelMessage);
 }
 
-function isSizeError(message) {
-  return /size|resolution|dimensions|分辨率|尺寸/i.test(String(message || ''));
-}
-
-async function retryWithoutSizeIfNeeded({ responseData, provider, endpoint, apiKey, payload, errorMessage }) {
-  if (!isSizeError(errorMessage)) throw new Error(errorMessage);
-
-  const retryPayload = { ...payload, size: 'auto' };
-  const retryResponse = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(retryPayload)
-  });
-  const retryData = await retryResponse.json();
-  if (!retryResponse.ok) throw new Error(retryData.error?.message || responseData.error?.message || `${provider.name} 图片生成失败。`);
-
-  return {
-    imageUrl: extractImageUrl(retryData),
-    warning: '所选分辨率当前接口不支持，已自动使用默认分辨率生成。'
-  };
-}
-
-async function retryToolWithoutSizeIfNeeded({ responseData, provider, endpoint, apiKey, payload, errorMessage }) {
-  if (!isSizeError(errorMessage)) throw new Error(errorMessage);
-
-  const retryPayload = {
-    ...payload,
-    tools: payload.tools?.map((tool) => ({ ...tool, size: 'auto' })) || []
-  };
-  const retryResponse = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(retryPayload)
-  });
-  const retryData = await retryResponse.json();
-  if (!retryResponse.ok) throw new Error(retryData.error?.message || responseData.error?.message || `${provider.name} 图片生成失败。`);
-
-  return {
-    imageUrl: extractImageUrl(retryData),
-    warning: '所选分辨率当前接口不支持，已自动使用默认分辨率生成。'
-  };
-}
-
-function dataUrlToFile(dataUrl, filename) {
-  const match = String(dataUrl || '').match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-  if (!match) throw new Error('参考图格式无效。');
-
-  const mimeType = match[1];
-  const buffer = Buffer.from(match[2], 'base64');
-  return {
-    filename,
-    blob: new Blob([buffer], { type: mimeType })
-  };
+async function readRemoteImage(source) {
+  const { data } = await downloadRemoteImage(source);
+  return { data, mimeType: detectImageType(data) };
 }
 
 function sendDataImage(res, dataUrl) {
-  const match = String(dataUrl || '').match(/^data:(image\/[^;]+);base64,(.+)$/);
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/]+={0,2})$/i.exec(dataUrl);
   if (!match) return res.status(404).json({ error: '图片不存在。' });
+  const data = Buffer.from(match[2], 'base64');
+  // 旧版本可能保存了 SVG 占位图，保留沙箱响应以兼容原有历史。
+  return sendStoredImage(res, { data, mimeType: match[1] === 'image/svg+xml' ? match[1] : detectImageType(data) });
+}
 
-  const buffer = Buffer.from(match[2], 'base64');
-  res.setHeader('Content-Type', match[1]);
-  res.setHeader('Cache-Control', 'private, max-age=86400');
-  res.send(buffer);
+function sendStoredImage(res, { data, mimeType }) {
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.setHeader('Cache-Control', 'private, no-store');
+  return res.type(mimeType).send(data);
 }
 
 function dataUrlToApproxBytes(dataUrl) {
@@ -1450,52 +1445,8 @@ function formatBytes(bytes) {
 }
 
 function sizeForJob(job) {
-  if (job.size && job.size !== 'auto') return job.size;
+  if (/^\d{2,4}x\d{2,4}$/.test(job.size || '')) return job.size;
   return sizeForRatio(job.ratio);
-}
-
-function xaiImageSizeParams(job) {
-  const size = String(job.size || job.ratio || 'auto');
-
-  if (size === 'auto') {
-    return { aspect_ratio: 'auto' };
-  }
-
-  const [width, height] = size.split('x').map((item) => Number.parseInt(item, 10));
-  if (!width || !height) {
-    return { aspect_ratio: 'auto' };
-  }
-
-  const resolution = Math.max(width, height) >= 1800 ? '2k' : '1k';
-  const aspectRatio = reduceAspectRatio(width, height);
-
-  return {
-    aspect_ratio: aspectRatio,
-    resolution
-  };
-}
-
-function reduceAspectRatio(width, height) {
-  const divisor = greatestCommonDivisor(width, height);
-  const ratio = `${width / divisor}:${height / divisor}`;
-  const supported = new Set(['1:1', '3:4', '4:3', '9:16', '16:9', '2:3', '3:2', '9:19.5', '19.5:9', '9:20', '20:9', '1:2', '2:1']);
-
-  if (supported.has(ratio)) return ratio;
-  if (width === height) return '1:1';
-  return width > height ? '16:9' : '9:16';
-}
-
-function greatestCommonDivisor(left, right) {
-  let a = Math.abs(left);
-  let b = Math.abs(right);
-
-  while (b) {
-    const next = a % b;
-    a = b;
-    b = next;
-  }
-
-  return a || 1;
 }
 
 function sizeForRatio(ratio) {
@@ -1505,66 +1456,8 @@ function sizeForRatio(ratio) {
   return '1024x1024';
 }
 
-function createGeneratedSvg({ prompt, providerName, generationType, style, ratio }) {
-  const [width, height] = dimensionsForRatio(ratio);
-  const escapedPrompt = escapeHtml(prompt);
-  const escapedStyle = escapeHtml(`${providerName} · ${generationType} · ${style}`);
-  const color = providerName?.includes('Grok') ? '#111827' : '#2563eb';
-  const secondary = providerName?.includes('Grok') ? '#22c55e' : '#7c3aed';
-  const svg = `
-    <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-      <defs>
-        <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="#f8fafc"/>
-          <stop offset="48%" stop-color="${color}"/>
-          <stop offset="100%" stop-color="${secondary}"/>
-        </linearGradient>
-        <radialGradient id="glow" cx="50%" cy="38%" r="52%">
-          <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72"/>
-          <stop offset="55%" stop-color="#ffffff" stop-opacity="0.16"/>
-          <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
-        </radialGradient>
-        <filter id="blur">
-          <feGaussianBlur stdDeviation="18"/>
-        </filter>
-      </defs>
-      <rect width="100%" height="100%" fill="url(#bg)"/>
-      <circle cx="${width * 0.78}" cy="${height * 0.24}" r="${Math.min(width, height) * 0.24}" fill="url(#glow)"/>
-      <circle cx="${width * 0.18}" cy="${height * 0.78}" r="${Math.min(width, height) * 0.18}" fill="#fff" opacity="0.18" filter="url(#blur)"/>
-      <path d="M ${width * 0.08} ${height * 0.68} C ${width * 0.26} ${height * 0.48}, ${width * 0.42} ${height * 0.88}, ${width * 0.62} ${height * 0.64} S ${width * 0.88} ${height * 0.46}, ${width * 0.96} ${height * 0.58}" fill="none" stroke="#fff" stroke-width="6" opacity="0.34"/>
-      <g transform="translate(${width * 0.08}, ${height * 0.1})">
-        <rect width="${width * 0.84}" height="${height * 0.8}" rx="34" fill="#ffffff" opacity="0.82" stroke="#ffffff" stroke-opacity="0.5"/>
-        <text x="36" y="64" fill="#0f172a" font-family="Inter, Arial, sans-serif" font-size="24" font-weight="700" letter-spacing="3">IMAGE STUDIO</text>
-        <text x="36" y="112" fill="#475569" font-family="Inter, Arial, sans-serif" font-size="18">${escapedStyle}</text>
-        <foreignObject x="36" y="150" width="${width * 0.72}" height="${height * 0.42}">
-          <div xmlns="http://www.w3.org/1999/xhtml" style="font-family: Inter, Arial, sans-serif; color: #0f172a; font-size: 34px; line-height: 1.15; font-weight: 800; word-break: break-word;">${escapedPrompt}</div>
-        </foreignObject>
-      </g>
-    </svg>`;
-
-  return `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
-}
-
-function dimensionsForRatio(ratio) {
-  if (ratio === '16:9') return [1280, 720];
-  if (ratio === '9:16') return [720, 1280];
-  if (ratio === '4:3') return [1200, 900];
-  return [1024, 1024];
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#039;');
-}
-
-// 始终绑 0.0.0.0（涵盖 127.0.0.1），不要用面板注入的外网 SERVER_IP，
-// 否则 cloudflared 从容器内用 localhost 连不上（connection refused）。
-const host = '0.0.0.0';
+const host = process.env.BIND_HOST || '0.0.0.0';
 app.listen(port, host, () => {
   console.log(`Image Studio API running on http://${host}:${port}`);
-  startTunnel(port);
+  if (process.env.SKIP_TUNNEL !== '1') startTunnel(port);
 });

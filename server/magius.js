@@ -1,0 +1,104 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
+const origin = 'https://img.magius-wing.me';
+const tasksUrl = origin + '/v1/images/tasks';
+export const magiusReferenceLimit = 4;
+
+export function isMagiusBaseUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.origin === origin && !url.username && !url.password && !url.search && !url.hash
+      && ['', '/v1'].includes(url.pathname.replace(/\/+$/, ''));
+  } catch {
+    return false;
+  }
+}
+
+export async function generateMagiusImage(payload, apiKey, timeoutMs) {
+  const headers = { Authorization: 'Bearer ' + apiKey };
+  const requestOptions = { headers, redirect: 'error' };
+  let response;
+  let task;
+  try {
+    response = await fetch(tasksUrl, {
+      ...requestOptions,
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(Math.min(timeoutMs, 15000))
+    });
+    task = await readTask(response);
+  } catch {
+    throw new Error('Magius 提交结果未知，未自动重提。请先在上游查看任务记录。');
+  }
+  if (!response.ok) throw taskError(response, task);
+  if (typeof task?.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(task.id)) {
+    throw new Error('Magius 未返回有效的任务编号，未自动重提。请先在上游查看任务记录。');
+  }
+  return pollTask(tasksUrl + '/' + task.id, requestOptions, Math.min(timeoutMs, 310000));
+}
+
+async function pollTask(url, requestOptions, timeoutMs) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const result = await getTask(url, requestOptions, signal);
+      if (result) {
+        if (result.status === 'succeeded') {
+          if (typeof result.url !== 'string' || !/^https?:\/\//i.test(result.url)) {
+            throw new Error('Magius 任务已完成，但未返回有效的图片链接。');
+          }
+          return result.url;
+        }
+        if (result.status === 'failed') {
+          throw new Error('Magius 生图失败：' + (messageFromTask(result) || '上游未返回失败原因。'));
+        }
+        if (!['queued', 'pending', 'running', 'processing'].includes(result.status)) {
+          throw new Error('Magius 返回了无法识别的任务状态，请先在上游查看任务记录。');
+        }
+      }
+      await delay(3000, undefined, { signal });
+    }
+  } catch (error) {
+    if (signal.aborted) throw new Error('Magius 等待超时，任务可能仍在运行。请先在上游查看任务记录。');
+    throw error;
+  }
+}
+
+async function getTask(url, requestOptions, signal) {
+  let response;
+  let task;
+  try {
+    response = await fetch(url, { ...requestOptions, signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) });
+    if (response.status === 429 || response.status >= 500) {
+      await response.body?.cancel();
+      return null;
+    }
+    task = await readTask(response);
+  } catch {
+    // 轮询请求可以重试。提交请求可能已接单，不能用同样的重试策略。
+    return null;
+  }
+  if (!response.ok) throw taskError(response, task);
+  return task;
+}
+
+async function readTask(response) {
+  const body = await response.text();
+  try {
+    return JSON.parse(body) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function messageFromTask(task) {
+  const message = typeof task.error === 'string' ? task.error : task.error?.message || task.message;
+  return typeof message === 'string' ? message.slice(0, 240) : '';
+}
+
+function taskError(response, task) {
+  const message = messageFromTask(task);
+  return new Error('Magius 请求失败（HTTP ' + response.status + '）' + (message ? '：' + message : '。'));
+}

@@ -1,156 +1,42 @@
-# 部署指南（Vortexa / Pterodactyl + Cloudflare Tunnel）
+# 部署指南
 
-本文档说明如何把 Image Studio 部署到 Vortexa（基于 Pterodactyl 的 Node.js 托管），
-并通过 Cloudflare Tunnel 绑定自定义域名。
+适用于普通 Node.js 托管和 Pterodactyl 面板。部署前使用受支持的 Node.js 版本构建前端，建议使用 22.12 或更高版本。
 
----
+## 准备发布文件
 
-## 一、前置要点（务必先读）
-
-Pterodactyl 面板和普通 Node 平台不同，有几个关键差异：
-
-1. **端口是面板分配的**：容器通过环境变量 `SERVER_PORT` 注入端口（例如 `25959`），
-   不是 `PORT`。代码已兼容：`process.env.SERVER_PORT || process.env.PORT || 3001`，
-   并监听 `0.0.0.0`，无需手动配置端口。
-2. **不会自动构建前端**：该 egg 只做 `npm install` + `node <MAIN_FILE>`，不跑 `npm run build`。
-   而且容器内 Node 版本可能与 vite 不兼容（见"已知坑"），**所以前端必须本地构建好，
-   把 `dist/` 一并提交进仓库**，容器直接使用。
-3. **`/home/container` 是持久盘**：`data/store.json`（用户、历史）重启不丢，
-   只有 Settings → Reinstall 才会清空。
-4. **入口不是 `index.js`**：本项目入口是 `server/index.js`，Startup 页 `MAIN_FILE` 必须改。
-
----
-
-## 二、面板配置（Startup 页）
-
-走 Git 部署，只需核对以下几项，其余保持默认：
-
-| 变量 | 值 | 说明 |
-|------|-----|------|
-| `GIT_ADDRESS` | `https://github.com/qq353167950/image-studio.git` | 仓库地址 |
-| `BRANCH` | `main` | **注意**：老 egg 可能默认填 `master`，会拉不到，务必核对 |
-| `MAIN_FILE` | `*.js` | 默认是 `index.js`，**必须改**。填字面量 `*.js`（不是 `server/index.js`），原因见「已知坑」的 egg ts-node 崩溃条 |
-| `AUTO_UPDATE` | `1`（开） | 每次启动自动 `git pull`，是"改代码后自动更新"的关键 |
-| `USER_UPLOAD` | `0`（关） | 走 Git 部署就关掉；想手动传文件才开 |
-| Git Username / Access Token | 留空 | 仓库是 public，不需要认证 |
-
-环境变量（密钥、管理员密码等）不用配，默认值在代码里。
-
----
-
-## 三、首次部署
-
-1. 按上表填好 Startup 页并保存。
-2. 如果容器是空的（DISK 显示 0 B），点 **Start 不会拉代码**——git clone 发生在
-   **安装阶段**，不是启动阶段。此时去 **Settings → Reinstall Server** 强制跑安装：
-   会执行 `git clone` + `npm install`。（容器为空时 Reinstall 无数据风险。）
-3. 安装完成后自动进入启动，Console 应出现：
-   ```
-   Image Studio API running on http://<IP>:<SERVER_PORT>
-   [tunnel] 启动 Cloudflare Tunnel，转发至 localhost:<SERVER_PORT> …
-   Registered tunnel connection ...
-   ```
-4. 打开 `https://<你的域名>`，用 `admin` / `admin123` 登录。
-
----
-
-## 四、Cloudflare Tunnel 配置
-
-给项目绑定自定义域名 + 免费 HTTPS，容器无需开放额外端口。
-
-### 1. 创建隧道
-- Cloudflare 控制台 → **Zero Trust** → **Networks → Tunnels** → **Create a tunnel**
-- 类型选 **Cloudflared** → 起名（如 `image-studio`）→ Save
-- 在 "Install and run a connector" 页，复制命令里 `eyJ` 开头的那一整段 **token**
-  （不要复制前面的 `cloudflared service install`）
-
-### 2. 配置域名路由（Public Hostname）
-- **Subdomain**：如 `img`（用根域名则留空）
-- **Domain**：选你托管在 Cloudflare 的域名
-- **Type**：`HTTP`
-- **URL**：`localhost:<SERVER_PORT>`
-  ⚠️ 端口必须是面板分配的 `SERVER_PORT`（如 `25959`），不是 3001
-- Save
-
-### 3. 放入 token
-在面板 **Files → config/** 新建 `tunnel-token.txt`，粘入 token（整个文件只放这一串，
-无多余空格换行）。此文件已被 `.gitignore` 排除，不会进仓库。
-
-> 也可用环境变量 `CLOUDFLARE_TUNNEL_TOKEN`，代码优先读它，其次读该文件。
-
-### 4. 重启
-点 **Restart**，日志出现 `Registered tunnel connection` 即表示隧道已连上。
-Cloudflare 隧道列表状态变绿（HEALTHY）也是同样含义。
-
----
-
-## 五、日常更新流程（重要）
-
-因为 `AUTO_UPDATE=1`，服务器会在启动时 `git pull`。所以更新分两种情况：
-
-### 只改了后端（`server/` 等）
 ```bash
-git add -A
-git commit -m "..."
-git push
+npm ci
+npm test
+npm run build
 ```
-然后面板 **Restart**。启动时 pull 到最新代码即可生效。
 
-### 改了前端（`src/`、`index.html`、`vite.config.js`）
-**必须本地重新构建并把 `dist/` 一起提交**，因为容器内不构建前端：
-```bash
-# 在 Git Bash 中执行（不要用 npm run build，Windows cmd 下会因 NODE_PATH 前缀报错）
-./node_modules/.bin/vite build
+发布包保留 `server/`、`scripts/`、`config/models.json`、`dist/`、`package.json` 和 `package-lock.json`。保留源码便于重新构建。排除 `node_modules/`、`.git/`、`data/`、环境变量文件和隧道密钥。`dist/` 是运行时前端文件，面板没有构建步骤时需随本次源码发布。
 
-git add -A            # 包含 dist/
-git commit -m "..."
-git push
-```
-然后面板 **Restart**。
+## 启动服务
 
-> 判断更新是否生效：看启动日志第一行 git 结果。应显示 `Updating xxx..yyy` 并列出变更文件；
-> 若显示 `Already up to date` 但你确实推了新代码，说明 pull 没生效，去 Settings 点一次
-> **Reinstall**（数据在持久盘不丢）。
+1. 将运行数据放到持久、可写目录，并设置 `DATA_DIR`。未设置时使用项目下的 `data/`。
+2. 新部署设置 `DEFAULT_ADMIN_PASSWORD`，要求 12～20 位，可使用英文字母、数字和常见符号。
+3. 安装依赖后执行 `npm start`，入口为 `server/index.js`。监听端口依次读取 `SERVER_PORT`、`PORT`，两者都未设置时使用 `3001`。默认绑定 `0.0.0.0`，可用 `BIND_HOST` 修改。
+4. 访问部署地址并使用 `admin` 登录。设置「默认模型配置」，填入与 `gpt-image-2.6` 兼容的 Base URL、API Key 和模型名。设置方法及请求字段见 [README](README.md)。
+5. 访问 `/api/health` 检查服务响应，再在界面确认登录，以及已配置入口的生图、预览和下载。生图请求可能产生上游费用。
 
----
+## Pterodactyl 面板
 
-## 六、已知坑
+面板允许自定义启动命令时，使用 `node server/index.js`。Git 部署时按面板要求设置仓库地址、分支和启动入口。面板分配的端口会通过 `SERVER_PORT` 注入。
 
-- **容器 Node 版本偏低**：实测容器为 Node v21.7.3，而 vite 8 要求 20.19+ 或 22.12+，
-  且 rolldown 缺 Linux 原生二进制，导致在服务器上 `vite build` 必然失败。
-  **解决办法就是本项目采用的策略：本地构建，提交 `dist/`，容器直接托管。**
-  代码里的自动构建只在 `dist/` 完全缺失时兜底尝试一次，正常流程不依赖它。
-- **cloudflared 首次需联网下载**（约 36MB）。若容器禁外网导致
-  `[tunnel] cloudflared 下载失败`，可手动下载对应平台二进制上传到 `bin/cloudflared`
-  并加可执行权限。
-- **egg 强制走 ts-node 导致崩溃**：部分 Node egg 的启动脚本形如
-  `if [[ "${MAIN_FILE}" == "*.js" ]]; then node ...; else ts-node --esm ...; fi`。
-  这里 `"*.js"` 被加了引号，bash 当**字面量**比较而非通配匹配，普通入口
-  （如 `server/index.js`）永远匹配不上，于是被路由到 `ts-node`，而容器里的
-  `ts-node@10.9.2 --esm` 在 Node 21/22 上会崩在
-  `configuration.js:91 Cannot read properties of undefined (reading 'fileExists')`。
-  这是 egg 的 bug，与本项目代码无关。
-  **解决办法**：把 Startup 页的 `MAIN_FILE` 设为字面量 `*.js`（命中 node 分支）。
-  项目 `postinstall`（`scripts/prepare-entry.mjs`）会在容器安装阶段生成一个文件名就叫
-  `*.js` 的 ESM 引导文件，只负责 `import('./server/index.js')`；
-  `node "/home/container/*.js"` 在双引号内不做通配展开，直接打开该字面文件，全程不碰 ts-node。
-  该引导文件已在 `.gitignore` 中排除，不进仓库；Windows 不允许 `*` 文件名，本地生成会自动跳过，不影响开发。
-  若面板允许编辑 Startup Command，更干净的做法是把该判断的引号去掉
-  （`[[ ${MAIN_FILE} == *.js ]]`）或直接改为 `node "/home/container/${MAIN_FILE}"`。
-- **公开仓库 + 默认密码**：`data/store.json` 含默认 `admin/admin123`，public 仓库任何人可见。
-  正式使用请登录后修改密码。
+部分 Node egg 使用 Bash 表达式 `[[ "${MAIN_FILE}" == "*.js" ]]` 来决定是否交给 Node。该表达式比较字面量，普通 JS 路径会落到 ts-node 分支。这类 egg 可将 `MAIN_FILE` 设置为字面量 `*.js`。Linux 安装依赖时，`scripts/prepare-entry.mjs` 会生成同名入口并加载 `server/index.js`。Windows 安装时会跳过该入口，使用 `npm start` 即可。
 
----
+面板普通重启可以使用已部署的文件。启用自动更新前，确保仓库和服务器工作区均没有运行数据文件需要由 Git 更新；发布时随源码更新 `dist/`。安装、重装或覆盖文件前备份整个数据目录，以面板的实际保留策略为准。
 
-## 七、备用：手动上传部署
+## Cloudflare Tunnel
 
-不走 Git 也可以打包上传：
+1. 在 Cloudflare Zero Trust 中创建 Cloudflared 隧道，配置公开域名转发到 `http://localhost:<SERVER_PORT>`，端口使用面板实际分配值。
+2. 在服务端设置 `CLOUDFLARE_TUNNEL_TOKEN`，或将令牌单独放在 `config/tunnel-token.txt`。环境变量优先。令牌随部署环境保管。
+3. 在 Linux x64 或 arm64 环境中，应用会使用 `bin/cloudflared`，该文件缺失时会尝试下载。受限网络下可预先放置对应平台的可执行文件。自管反向代理或无需隧道时可设置 `SKIP_TUNNEL=1`。
 
-1. 本地构建：`./node_modules/.bin/vite build`
-2. 打包（排除 `node_modules`、`.git`）：`server/ src/ config/ dist/ data/ index.html vite.config.js package.json package-lock.json README.md`
-3. 面板 Startup 页把 `USER_UPLOAD` 开为 `1`
-4. Files 页上传压缩包到 `/home/container`，右键 Unarchive 解压（注意不要多套一层目录）
-5. `MAIN_FILE` 同样改为 `server/index.js`
-6. Start（首次自动 `npm install`）
+## 升级旧版本
 
-手动上传方式下 `config/tunnel-token.txt` 可直接打包带上（本地填好），无需在面板另建。
+1. 停止旧服务，并备份整个运行目录、上游密钥和外部设置的 `APP_TOKEN_SECRET`。保留升级前的副本，回滚时与旧代码配套使用。
+2. 将新版发布到干净目录，设置 `DATA_DIR` 指向已有数据副本。旧版本已跟踪的 `data/store.json` 不应从 Git 或发布包覆盖运行数据。忽略规则对 Git 已跟踪文件不生效。
+3. 旧管理员仍用出厂默认密码时，首次启动新版前设置新的 `DEFAULT_ADMIN_PASSWORD`。新版会将旧明文用户密码转换为哈希并写回数据文件。旧登录令牌需重新登录。
+4. 核对账号、任务历史和图片后再切换流量。新版图片放在 `data/images/`，备份和恢复须与 `store.json` 及 `token-secret` 一起处理。对于仍保存为旧上游链接的图片，可读性取决于链接是否有效。旧版启动时可能不认识新版密码和图片字段，回滚时使用升级前备份。
