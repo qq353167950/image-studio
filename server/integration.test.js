@@ -73,7 +73,8 @@ async function createFixture(t, legacy, magius = false) {
   const requests = [];
   const pending = [];
   let timedOut = false;
-  const env = { DATA_DIR: dataDir, SKIP_TUNNEL: '1', SKIP_AUTO_BUILD: '1', DEFAULT_ADMIN_PASSWORD: password, MAX_RUNNING_JOBS: '2', MAX_QUEUED_JOBS: '5', UPSTREAM_TIMEOUT_MS: magius ? '7500' : '700' };
+  // DISABLE_SSRF_GUARD：测试用假域名（*.test）无法解析，需显式放行内网校验。
+  const env = { DATA_DIR: dataDir, SKIP_TUNNEL: '1', SKIP_AUTO_BUILD: '1', DISABLE_SSRF_GUARD: '1', DEFAULT_ADMIN_PASSWORD: password, MAX_RUNNING_JOBS: '2', MAX_QUEUED_JOBS: '5', UPSTREAM_TIMEOUT_MS: magius ? '7500' : '700' };
   const keys = Object.keys(process.env).filter((key) => /^(?:DEFAULT_|GPT_IMAGE_API_KEY$|XAI_API_KEY$|APP_TOKEN_SECRET$)/i.test(key));
   const previous = new Map([...keys, ...Object.keys(env)].map((key) => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];

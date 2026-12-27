@@ -1003,12 +1003,11 @@ button,
 
 /* 生成数量：左右加减步进器 */
 .number-stepper {
-  display: inline-grid;
-  grid-template-columns: 44px minmax(72px, 1fr) 44px;
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
   align-items: center;
   gap: 6px;
   width: 100%;
-  max-width: 220px;
   padding: 6px;
   border: 1px solid rgba(226, 232, 240, 0.72);
   border-radius: 18px;
@@ -1037,10 +1036,31 @@ button,
 }
 
 .number-stepper-value {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
   text-align: center;
   font-size: 14px;
   font-weight: 700;
   color: var(--ink);
+  background: transparent;
+  box-shadow: none;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+/* 隐藏 number input 自带的上下微调箭头（用左右加减按钮代替） */
+.number-stepper-value::-webkit-outer-spin-button,
+.number-stepper-value::-webkit-inner-spin-button {
+  margin: 0;
+  -webkit-appearance: none;
+}
+
+.number-stepper-value:focus {
+  outline: none;
+  border-color: transparent;
+  box-shadow: none;
 }
 
 .actions {

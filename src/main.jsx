@@ -39,6 +39,28 @@ const maxReferenceTotalBytes = 8 * 1024 * 1024;
 // 服务端 MAX_INPUT_IMAGE_LENGTH 默认 1_400_000（data URL 字符串长度）。
 const maxReferenceImageLength = 1_400_000;
 
+// 弹窗可访问性：Esc 关闭 + 打开时把焦点移入容器，关闭后归还。
+function useDialog(open, onClose) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const previous = document.activeElement;
+    ref.current?.focus?.();
+    function onKeyDown(event) {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        onClose();
+      }
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      previous?.focus?.();
+    };
+  }, [open, onClose]);
+  return ref;
+}
+
 function App() {
   const [token, setToken] = useState(() => localStorage.getItem('image-studio-token') || '');
   const [user, setUser] = useState(null);
@@ -617,7 +639,21 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
             <span>生成数量</span>
             <div className="number-stepper" role="group" aria-label="生成数量">
               <button type="button" aria-label="减少生成数量" disabled={Number(form.imageCount) <= 1} onClick={() => setForm((current) => ({ ...current, imageCount: Math.max(1, Number(current.imageCount) - 1) }))}>−</button>
-              <span className="number-stepper-value" aria-live="polite">{form.imageCount} 张</span>
+              <input
+                className="number-stepper-value"
+                type="number"
+                inputMode="numeric"
+                min="1"
+                max="4"
+                step="1"
+                aria-label="生成数量"
+                value={form.imageCount}
+                onChange={(event) => {
+                  // 空值/非法输入按 1 处理，避免受控组件把输入框弹回旧值。
+                  const next = Number.parseInt(event.target.value, 10);
+                  setForm((current) => ({ ...current, imageCount: Number.isFinite(next) ? Math.min(4, Math.max(1, next)) : 1 }));
+                }}
+              />
               <button type="button" aria-label="增加生成数量" disabled={Number(form.imageCount) >= 4} onClick={() => setForm((current) => ({ ...current, imageCount: Math.min(4, Number(current.imageCount) + 1) }))}>＋</button>
             </div>
           </div>
@@ -827,6 +863,7 @@ function ReferenceGrid({ images, token = '', onOpen, onRemove, readonly = false 
 
 function SettingsDialog({ inline = false, settings, setSettings, availableModels, mode, isAdmin, onModeChange, onFetchModels, onSubmit, onClose }) {
   const [keyVisible, setKeyVisible] = useState(false);
+  const dialogRef = useDialog(!inline, onClose);
 
   function handleClose(event) {
     event?.preventDefault?.();
@@ -869,7 +906,7 @@ function SettingsDialog({ inline = false, settings, setSettings, availableModels
   if (inline) return <section className="card inline-panel-wrap">{content}</section>;
 
   return (
-    <div className="modal-backdrop" onClick={handleClose}>
+    <div className="modal-backdrop" onClick={handleClose} ref={dialogRef} role="dialog" aria-modal="true" aria-label="模型配置" tabIndex={-1}>
       {content}
     </div>
   );
@@ -888,6 +925,7 @@ function SecretInput({ label, value, placeholder, visible, onToggle, onChange })
 }
 
 function PasswordDialog({ inline = false, form, setForm, onSubmit, onClose }) {
+  const dialogRef = useDialog(!inline, onClose);
   const content = (
       <div className={inline ? 'settings-modal password-modal inline-settings-panel' : 'settings-modal password-modal'} onClick={(event) => event.stopPropagation()}>
         <form className="settings-card" onSubmit={onSubmit}>
@@ -915,7 +953,7 @@ function PasswordDialog({ inline = false, form, setForm, onSubmit, onClose }) {
   if (inline) return <section className="card inline-panel-wrap">{content}</section>;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={onClose} ref={dialogRef} role="dialog" aria-modal="true" aria-label="修改密码" tabIndex={-1}>
       {content}
     </div>
   );
@@ -923,7 +961,8 @@ function PasswordDialog({ inline = false, form, setForm, onSubmit, onClose }) {
 
 function ModelInput({ label, value, placeholder, models, onFetchModels, onChange }) {
   const listId = `available-models-${label.replaceAll(' ', '-')}`;
-  const inputId = `model-input-${label}`;
+  // id 会进入 DOM 与 CSS 选择器，标签里的空格需替换掉（与 listId 的处理一致）。
+  const inputId = `model-input-${label.replaceAll(' ', '-')}`;
 
   return (
     <div className="field">
@@ -1126,6 +1165,7 @@ function failureHint(message) {
 }
 
 function ConfirmDialog({ group, user, onCancel, onConfirm }) {
+  const dialogRef = useDialog(true, onCancel);
   const lead = group[0];
   const description = user.role === 'admin'
     ? '管理员删除后，这条历史记录会从系统中永久移除。'
@@ -1134,7 +1174,7 @@ function ConfirmDialog({ group, user, onCancel, onConfirm }) {
   const confirmDescription = [description, batchDescription].filter(Boolean).join('');
 
   return (
-    <div className="modal-backdrop confirm-backdrop" onClick={onCancel}>
+    <div className="modal-backdrop confirm-backdrop" onClick={onCancel} ref={dialogRef} role="dialog" aria-modal="true" aria-label="确认删除" tabIndex={-1}>
       <div className="confirm-modal" onClick={(event) => event.stopPropagation()}>
         <div className="section-head">
           <h2>确认删除</h2>
@@ -1152,8 +1192,9 @@ function ConfirmDialog({ group, user, onCancel, onConfirm }) {
 }
 
 function UsersPanel({ users, onClose }) {
+  const dialogRef = useDialog(true, onClose);
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={onClose} ref={dialogRef} role="dialog" aria-modal="true" aria-label="用户管理" tabIndex={-1}>
       <div className="settings-modal users-modal" onClick={(event) => event.stopPropagation()}>
         <div className="settings-card">
           <div className="section-head">
@@ -1185,8 +1226,9 @@ function UsersPanel({ users, onClose }) {
 }
 
 function Lightbox({ job, user, token, onClose, onCopy, onDownload, downloadingIds = [] }) {
+  const dialogRef = useDialog(true, onClose);
   return (
-    <div className="lightbox" onClick={onClose}>
+    <div className="lightbox" onClick={onClose} ref={dialogRef} role="dialog" aria-modal="true" aria-label="图片预览" tabIndex={-1}>
       <div className="lightbox-panel" onClick={(event) => event.stopPropagation()}>
         <button className="close" type="button" onClick={onClose}>关闭</button>
         <JobImage imageUrl={job.imageUrl} token={token} alt={job.prompt} />
@@ -1627,13 +1669,14 @@ function installClientDiagnostics(token) {
     }
   }, { passive: true, signal });
   document.addEventListener('click', (event) => {
-    const target = event.target?.closest?.('a, button, input, select, textarea, label');
+    // 输入类控件不上报文本，避免把用户在输入框里填的内容带进诊断日志。
+    const target = event.target?.closest?.('a, button, select, label');
     if (!target) return;
     report('interaction', {
       tag: target.tagName,
       type: target.getAttribute('type') || '',
       href: (target.getAttribute('href') || '').split(/[?#]/, 1)[0],
-      text: target.textContent?.slice(0, 40) || ''
+      text: target.textContent?.replace(/\s+/g, ' ').trim().slice(0, 40) || ''
     });
   }, { capture: true, signal });
 

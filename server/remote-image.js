@@ -50,3 +50,37 @@ export async function downloadRemoteImage(source) {
   }
   throw new Error('上游图片链接不可用，或图片格式不受支持。');
 }
+
+/**
+ * 校验「用户可配置的上游地址」不能指向内网/回环/保留地址。
+ * 用于 Base URL 这类会被服务端直接请求的字段（防 SSRF）。
+ * 返回 '' 表示通过，否则返回可展示的错误文案。
+ */
+export async function assertPublicEndpoint(baseUrl) {
+  // 集成测试/自托管内网场景可用环境变量显式放行；生产默认启用校验。
+  if (process.env.DISABLE_SSRF_GUARD === '1') return '';
+  let url;
+  try {
+    url = new URL(String(baseUrl || ''));
+  } catch {
+    return '';
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) return '接口地址必须以 http:// 或 https:// 开头。';
+  const hostname = url.hostname.replace(/^\[|\]$/g, '');
+  const family = isIP(hostname);
+  let addresses;
+  if (family) {
+    addresses = [{ address: hostname, family }];
+  } else {
+    try {
+      addresses = await lookup(hostname, { all: true });
+    } catch {
+      return '接口地址的域名无法解析，请检查后重试。';
+    }
+  }
+  if (!addresses?.length) return '接口地址的域名无法解析，请检查后重试。';
+  const blockedAddress = addresses.some(({ address, family: f }) => (f === 4
+    ? blocked.check(address)
+    : !globalIpv6.check(address, 'ipv6') || blocked.check(address, 'ipv6')));
+  return blockedAddress ? '接口地址不能指向内网或保留地址。' : '';
+}

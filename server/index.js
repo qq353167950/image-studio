@@ -9,7 +9,7 @@ import { startTunnel } from './tunnel.js';
 import { resolveImageSize, xaiImageSizeParams } from './image-size.js';
 import { hashPassword, verifyPassword } from './password.js';
 import { generateMagiusImage, isMagiusBaseUrl, magiusReferenceLimit } from './magius.js';
-import { downloadRemoteImage } from './remote-image.js';
+import { assertPublicEndpoint, downloadRemoteImage } from './remote-image.js';
 import { decodeDataImage, detectImageType, readImage, removeUnusedImages, saveImage } from './image-storage.js';
 
 const app = express();
@@ -213,10 +213,15 @@ app.get('/api/settings', requireAuth, (req, res) => {
   res.json({ settings: publicSettings(userOwnSettings(req.user)) });
 });
 
-app.put('/api/settings', requireAuth, (req, res) => {
+app.put('/api/settings', requireAuth, async (req, res) => {
   const normalized = normalizeUserSettings(req.body ?? {});
   const validationError = validateUserSettings(normalized);
   if (validationError) return res.status(400).json({ error: validationError });
+  for (const key of ['baseUrl', 'grokBaseUrl']) {
+    if (!normalized[key]) continue;
+    const endpointError = await assertPublicEndpoint(normalized[key]);
+    if (endpointError) return res.status(400).json({ error: `${key === 'grokBaseUrl' ? 'Grok' : 'GPT'} ${endpointError}` });
+  }
 
   const currentSettings = userOwnSettings(req.user);
   if (isMaskedSecret(normalized.apiKey, currentSettings.apiKey)) normalized.apiKey = currentSettings.apiKey;
@@ -235,10 +240,15 @@ app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {
   res.json({ settings: publicSettings(adminDefaultSettings()) });
 });
 
-app.put('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
+app.put('/api/admin/settings', requireAuth, requireAdmin, async (req, res) => {
   const normalized = normalizeUserSettings(req.body ?? {});
   const validationError = validateUserSettings(normalized);
   if (validationError) return res.status(400).json({ error: validationError });
+  for (const key of ['baseUrl', 'grokBaseUrl']) {
+    if (!normalized[key]) continue;
+    const endpointError = await assertPublicEndpoint(normalized[key]);
+    if (endpointError) return res.status(400).json({ error: `${key === 'grokBaseUrl' ? 'Grok' : 'GPT'} ${endpointError}` });
+  }
 
   const currentSettings = adminDefaultSettings();
   if (isMaskedSecret(normalized.apiKey, currentSettings.apiKey)) normalized.apiKey = currentSettings.apiKey;
@@ -272,6 +282,11 @@ app.post('/api/settings/models', requireAuth, async (req, res) => {
 
     if (!/^https?:\/\//.test(baseUrl)) {
       return res.status(400).json({ error: `${provider.id === 'grok' ? 'Grok' : 'GPT'} Base URL 必须以 http:// 或 https:// 开头。` });
+    }
+
+    const endpointError = await assertPublicEndpoint(baseUrl);
+    if (endpointError) {
+      return res.status(400).json({ error: `${provider.id === 'grok' ? 'Grok' : 'GPT'} ${endpointError}` });
     }
 
     if (!apiKey) {
@@ -769,6 +784,8 @@ function validateCredentials({ username, password }, { allowAdmin }) {
 function validateAdminLoginPassword(password) {
   if (!password) return '请输入密码。';
   if (!/^[A-Za-z0-9!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?`~]+$/.test(password)) return '密码只能使用英文、数字和常见特殊符号。';
+  // 管理员密码创建时要求 12 位以上，登录校验保持同一口径。
+  if (password.length < 12) return '管理员密码最少 12 位。';
   if (password.length > 20) return '密码最长 20 位。';
   return '';
 }
