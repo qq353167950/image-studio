@@ -1343,13 +1343,11 @@ function failureHint(message) {
 
 function ConfirmDialog({ group, user, onCancel, onConfirm }) {
   const dialogRef = useDialog(true, onCancel);
-  const lead = group[0];
   const description = user.role === 'admin'
     ? '管理员删除后，这条历史记录会从系统中永久移除。'
     : '';
   const batchDescription = group.length > 1 ? `本条记录共 ${group.length} 张图片，将一并删除。` : '';
   const confirmDescription = [description, batchDescription].filter(Boolean).join('');
-
   return (
     <div className="modal-backdrop confirm-backdrop" onClick={onCancel} ref={dialogRef} role="dialog" aria-modal="true" aria-label="确认删除" tabIndex={-1}>
       <div className="confirm-modal" onClick={(event) => event.stopPropagation()}>
@@ -1358,7 +1356,6 @@ function ConfirmDialog({ group, user, onCancel, onConfirm }) {
           <span>{user.role === 'admin' ? '永久删除' : '删除记录'}</span>
         </div>
         {confirmDescription ? <p className="muted compact">{confirmDescription}</p> : null}
-        <p className="confirm-prompt">{lead.prompt}</p>
         <div className="settings-actions confirm-actions">
           <button className="ghost" type="button" onClick={onCancel}>取消</button>
           <button className="primary danger-confirm" type="button" onClick={onConfirm}>确认删除</button>
@@ -1564,46 +1561,79 @@ function Lightbox({ job, user, token, onClose, onCopy, onDownload, downloadingId
   );
 }
 
+// 受保护图片（/api/jobs/... 需要 Bearer 鉴权）的 blob 缓存：
+// 同一 imageUrl + token 只拉一次，objectURL 常驻不回收，
+// 这样预览区、放大预览、历史记录之间切换时不会重复请求，也不会出现破图。
+const resolvedImageUrls = new Map(); // key: `${token}|${imageUrl}` → objectURL（已解析）
+const pendingImageTasks = new Map(); // key → Promise<objectURL>（进行中）
+
+function protectedImageKey(imageUrl, token) {
+  return `${token}|${imageUrl}`;
+}
+
+function loadProtectedImage(imageUrl, token) {
+  const key = protectedImageKey(imageUrl, token);
+  const resolved = resolvedImageUrls.get(key);
+  if (resolved) return Promise.resolve(resolved);
+  const pending = pendingImageTasks.get(key);
+  if (pending) return pending;
+  const task = fetch(imageUrl, {
+    headers: { Authorization: 'Bearer ' + token }
+  }).then((response) => {
+    if (!response.ok) throw new Error('图片读取失败');
+    return response.blob();
+  }).then((blob) => {
+    const objectUrl = URL.createObjectURL(blob);
+    resolvedImageUrls.set(key, objectUrl);
+    pendingImageTasks.delete(key);
+    return objectUrl;
+  }).catch((error) => {
+    // 失败不缓存，下次还能重试。
+    pendingImageTasks.delete(key);
+    throw error;
+  });
+  pendingImageTasks.set(key, task);
+  return task;
+}
+
 function JobImage({ imageUrl, token, ...attributes }) {
   const protectedImage = isProtectedImage(imageUrl);
-  const [loadedImage, setLoadedImage] = useState(null);
+  // 受保护图片：null=加载中，字符串=objectURL。
+  const [loadedUrl, setLoadedUrl] = useState(() => (protectedImage && token ? resolvedImageUrls.get(protectedImageKey(imageUrl, token)) || null : null));
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    if (!protectedImage || !token) return undefined;
+    const key = protectedImageKey(imageUrl, token);
+    const resolved = resolvedImageUrls.get(key);
+    if (resolved) {
+      setFailed(false);
+      setLoadedUrl(resolved);
+      return undefined;
+    }
+    let cancelled = false;
     setFailed(false);
-    if (!protectedImage || !token) return;
-
-    const controller = new AbortController();
-    let objectUrl;
-    fetch(imageUrl, {
-      cache: 'no-store',
-      headers: { Authorization: 'Bearer ' + token },
-      signal: controller.signal
-    }).then((response) => {
-      if (!response.ok) throw new Error('图片读取失败');
-      return response.blob();
-    }).then((blob) => {
-      if (controller.signal.aborted) return;
-      objectUrl = URL.createObjectURL(blob);
-      setLoadedImage({ imageUrl, token, objectUrl });
-    }).catch(() => {
-      if (!controller.signal.aborted) setFailed(true);
-    });
-
-    return () => {
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      // 清掉已失效的 objectURL，避免渲染指向已回收的 blob URL。
-      setLoadedImage((current) => (current?.objectUrl === objectUrl ? null : current));
-    };
-  }, [imageUrl, protectedImage, token]);
+    setLoadedUrl(null);
+    loadProtectedImage(imageUrl, token)
+      .then((url) => { if (!cancelled) setLoadedUrl(url); })
+      .catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [imageUrl, token, protectedImage]);
 
   if (failed) {
     return <span className="image-failed" role="img" aria-label={attributes.alt || '图片加载失败'}>图片加载失败</span>;
   }
 
-  const matched = loadedImage?.imageUrl === imageUrl && loadedImage?.token === token;
-  return <img {...attributes} loading={attributes.loading || 'lazy'} decoding="async" src={protectedImage ? (matched ? loadedImage.objectUrl : undefined) : imageUrl || undefined} />;
+  if (protectedImage) {
+    // 还没拿到 objectURL 之前不要渲染 <img>（src=undefined 会显示破图图标）。
+    if (!loadedUrl) {
+      return <span className="image-loading" aria-hidden="true" />;
+    }
+    return <img {...attributes} loading={attributes.loading || 'lazy'} decoding="async" src={loadedUrl} />;
+  }
+
+  if (!imageUrl) return <span className="image-loading" aria-hidden="true" />;
+  return <img {...attributes} loading={attributes.loading || 'lazy'} decoding="async" src={imageUrl} />;
 }
 
 function isProtectedImage(imageUrl) {
