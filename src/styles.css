@@ -954,6 +954,18 @@ button,
   object-fit: contain;
 }
 
+.image-failed {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  padding: 12px;
+  color: #94a3b8;
+  font-size: 13px;
+  text-align: center;
+  background: #f8fafc;
+}
+
 .caption {
   display: grid;
   gap: 10px;

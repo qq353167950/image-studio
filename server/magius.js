@@ -54,7 +54,8 @@ async function pollTask(url, requestOptions, timeoutMs) {
         if (result.status === 'failed') {
           throw new Error('Magius 生图失败：' + (messageFromTask(result) || '上游未返回失败原因。'));
         }
-        if (!['queued', 'pending', 'running', 'processing'].includes(result.status)) {
+        // 状态缺失（200 空体 / 网关占位页）视为瞬态，继续轮询而不是直接判失败。
+        if (result.status && !['queued', 'pending', 'running', 'processing'].includes(result.status)) {
           throw new Error('Magius 返回了无法识别的任务状态，请先在上游查看任务记录。');
         }
       }
@@ -87,14 +88,17 @@ async function getTask(url, requestOptions, signal) {
 async function readTask(response) {
   const body = await response.text();
   try {
-    return JSON.parse(body) ?? {};
+    const parsed = JSON.parse(body);
+    return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
-    return {};
+    // 空体 / 网关占位页：返回 null，由调用方按瞬态处理。
+    return null;
   }
 }
 
 function messageFromTask(task) {
-  const message = typeof task.error === 'string' ? task.error : task.error?.message || task.message;
+  // task 可能为 null（空响应体 / 非法 JSON）。
+  const message = typeof task?.error === 'string' ? task.error : task?.error?.message || task?.message;
   return typeof message === 'string' ? message.slice(0, 240) : '';
 }
 

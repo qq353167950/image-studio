@@ -41,6 +41,8 @@ const methods = [
   { value: 'chat', label: 'Chat' }
 ];
 const maxReferenceTotalBytes = 8 * 1024 * 1024;
+// 服务端 MAX_INPUT_IMAGE_LENGTH 默认 1_400_000（data URL 字符串长度）。
+const maxReferenceImageLength = 1_400_000;
 
 function App() {
   const [token, setToken] = useState(() => localStorage.getItem('image-studio-token') || '');
@@ -147,8 +149,10 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
   const [view, setView] = useState('studio');
   const [currentBatch, setCurrentBatch] = useState(null);
   const [submittingJob, setSubmittingJob] = useState(false);
+  const submittingRef = useRef(false);
   const [lightboxJob, setLightboxJob] = useState(null);
   const [toast, setToast] = useState('');
+  const savingSettingsRef = useRef(false);
   const [settings, setSettings] = useState(gptSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsRequestRef = useRef(0);
@@ -241,11 +245,15 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
     const ids = trackedJobIds.split('|');
 
     async function pollBatch() {
-      const updates = await Promise.all(ids.map((id) => api(`/api/jobs/${id}`, { token }).then((data) => data.job).catch(() => null)));
+      // 永久性失败（401/404 等）不能原地重试，转成终态让轮询自然结束。
+      const updates = await Promise.all(ids.map((id) => api(`/api/jobs/${id}`, { token, timeout: 8000 })
+        .then((data) => data.job)
+        .catch((error) => ({ id, status: 'failed', progress: 0, error: error.message || '任务查询失败' }))));
       if (cancelled) return;
 
       setCurrentBatch((current) => current?.map((job) => updates.find((item) => item?.id === job.id) || job) || null);
-      timer = setTimeout(pollBatch, 1600);
+      const stillActive = updates.some((item) => item && (item.status === 'queued' || item.status === 'running'));
+      if (stillActive) timer = setTimeout(pollBatch, 1600);
     }
 
     pollBatch();
@@ -262,6 +270,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
 
   async function handleGenerate(event) {
     event.preventDefault();
+    if (submittingRef.current) return;
     setToast('');
 
     const validationError = validateGenerateForm(form, models);
@@ -270,6 +279,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
       return;
     }
 
+    submittingRef.current = true;
     setSubmittingJob(true);
     const imageCount = Math.min(4, Math.max(1, Number(form.imageCount) || 1));
     const providerName = models.find((model) => model.id === form.providerId)?.name || 'GPT';
@@ -282,11 +292,13 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
         body: { ...form, imageCount }
       });
       const created = data.jobs?.length ? data.jobs : [data.job].filter(Boolean);
-      setCurrentBatch(created);
+      setCurrentBatch(created.length ? created : null);
+      if (!created.length) setToast('任务已提交，但未返回任务信息，请刷新查看。');
     } catch (error) {
       setCurrentBatch(null);
       setToast(error.message);
     } finally {
+      submittingRef.current = false;
       setSubmittingJob(false);
     }
   }
@@ -295,6 +307,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
     event?.preventDefault?.();
     event?.stopPropagation?.();
     setToast('');
+    if (savingSettingsRef.current) return;
 
     const validationError = validateGptSettings(settings, settingsMode === 'user');
     if (validationError) {
@@ -302,6 +315,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
       return;
     }
 
+    savingSettingsRef.current = true;
     try {
       const data = await api(settingsMode === 'admin' ? '/api/admin/settings' : '/api/settings', {
         method: 'PUT',
@@ -314,6 +328,8 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
       await loadProviders().catch(() => setToast('配置已保存，暂时无法刷新模型能力，请刷新页面。'));
     } catch (error) {
       setToast(error.message);
+    } finally {
+      savingSettingsRef.current = false;
     }
   }
 
@@ -447,23 +463,36 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
         };
       }));
 
-      const currentBytes = form.inputImages.reduce((total, image) => total + Number(image.bytes || dataUrlToBytes(image.dataUrl)), 0);
-      const acceptedImages = [];
-      let nextBytes = currentBytes;
-      for (const image of compressedImages) {
-        const imageBytes = Number(image.bytes || dataUrlToBytes(image.dataUrl));
-        if (nextBytes + imageBytes > maxReferenceTotalBytes) break;
-        acceptedImages.push(image);
-        nextBytes += imageBytes;
-      }
+      // 压缩期间用户可能已删除参考图或切换生成类型，必须基于最新状态重算名额与预算。
+      let added = 0;
+      let totalCompressed = 0;
+      const providerSupportsImageToImage = selectedProvider?.supportsImageToImage ?? true;
+      setForm((current) => {
+        const room = maxReferenceImages - current.inputImages.length;
+        let nextBytes = current.inputImages.reduce((total, image) => total + Number(image.bytes || dataUrlToBytes(image.dataUrl)), 0);
+        const acceptedImages = [];
+        for (const image of compressedImages) {
+          if (acceptedImages.length >= room) break;
+          const imageBytes = Number(image.bytes || dataUrlToBytes(image.dataUrl));
+          if (nextBytes + imageBytes > maxReferenceTotalBytes) break;
+          acceptedImages.push(image);
+          nextBytes += imageBytes;
+        }
+        if (!acceptedImages.length) return current;
+        added = acceptedImages.length;
+        totalCompressed = compressedImages.length;
+        return {
+          ...current,
+          inputImages: [...current.inputImages, ...acceptedImages],
+          generationType: providerSupportsImageToImage ? 'image-to-image' : current.generationType
+        };
+      });
 
-      if (!acceptedImages.length) {
+      if (!added) {
         setToast(`参考图总大小最多 ${formatBytes(maxReferenceTotalBytes)}，请删除部分参考图后再上传。`);
         return;
       }
-
-      setForm((current) => ({ ...current, inputImages: [...current.inputImages, ...acceptedImages].slice(0, maxReferenceImages), generationType: 'image-to-image' }));
-      setToast(acceptedImages.length < compressedImages.length || files.length > selectedFiles.length ? `已添加 ${acceptedImages.length} 张，数量或总大小达到上限。` : '参考图已压缩并添加');
+      setToast(added < totalCompressed || files.length > selectedFiles.length ? `已添加 ${added} 张，数量或总大小达到上限。` : '参考图已压缩并添加');
     } catch (error) {
       setToast(error.message);
     } finally {
@@ -981,6 +1010,7 @@ function HistoryPage({ user, token, onOpen, onCopy, onToast, onDownload, downloa
   const [loading, setLoading] = useState(true);
   const [deleteConfirmGroup, setDeleteConfirmGroup] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const [refreshToken, setRefreshToken] = useState(0);
 
   useEffect(() => {
     document.body.classList.toggle('modal-open', Boolean(deleteConfirmGroup));
@@ -1012,18 +1042,11 @@ function HistoryPage({ user, token, onOpen, onCopy, onToast, onDownload, downloa
     return () => {
       cancelled = true;
     };
-  }, [token, page]);
+  }, [token, page, refreshToken]);
 
-  async function reload() {
-    try {
-      const data = await api(`/api/history?page=${page}&pageSize=10`, { token });
-      setGroups(data.groups || []);
-      setTotal(data.total || 0);
-      setTotalPages(data.totalPages || 1);
-      if (!data.groups?.length && page > 1) setPage(Math.min(page - 1, data.totalPages || 1));
-    } catch (error) {
-      onToast(error.message);
-    }
+  // 删除后触发同一 effect 重新加载，避免 reload 与 load 并发覆盖。
+  function reload() {
+    setRefreshToken((value) => value + 1);
   }
 
   async function handleDeleteGroup(group) {
@@ -1034,10 +1057,10 @@ function HistoryPage({ user, token, onOpen, onCopy, onToast, onDownload, downloa
       // 删除整批：一批多张时逐条调用删除接口。
       await Promise.all(group.map((job) => api(`/api/jobs/${job.id}`, { method: 'DELETE', token })));
       onToast(user.role === 'admin' ? '历史记录已删除' : '历史记录已从你的列表移除');
-      await reload();
+      reload();
     } catch (error) {
       onToast(error.message);
-      await reload();
+      reload();
     } finally {
       setDeleting(false);
     }
@@ -1188,8 +1211,10 @@ function Lightbox({ job, user, token, onClose, onCopy, onDownload, downloadingId
 function JobImage({ imageUrl, token, ...attributes }) {
   const protectedImage = isProtectedImage(imageUrl);
   const [loadedImage, setLoadedImage] = useState(null);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    setFailed(false);
     if (!protectedImage || !token) return;
 
     const controller = new AbortController();
@@ -1205,16 +1230,24 @@ function JobImage({ imageUrl, token, ...attributes }) {
       if (controller.signal.aborted) return;
       objectUrl = URL.createObjectURL(blob);
       setLoadedImage({ imageUrl, token, objectUrl });
-    }).catch(() => {});
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    });
 
     return () => {
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
+      // 清掉已失效的 objectURL，避免渲染指向已回收的 blob URL。
+      setLoadedImage((current) => (current?.objectUrl === objectUrl ? null : current));
     };
   }, [imageUrl, protectedImage, token]);
 
+  if (failed) {
+    return <span className="image-failed" role="img" aria-label={attributes.alt || '图片加载失败'}>图片加载失败</span>;
+  }
+
   const matched = loadedImage?.imageUrl === imageUrl && loadedImage?.token === token;
-  return <img {...attributes} src={protectedImage ? (matched ? loadedImage.objectUrl : undefined) : imageUrl || undefined} />;
+  return <img {...attributes} loading={attributes.loading || 'lazy'} decoding="async" src={protectedImage ? (matched ? loadedImage.objectUrl : undefined) : imageUrl || undefined} />;
 }
 
 function isProtectedImage(imageUrl) {
@@ -1222,23 +1255,39 @@ function isProtectedImage(imageUrl) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    method: options.method || 'GET',
-    cache: 'no-store',
-    headers: {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'no-cache',
-      ...(options.token ? { Authorization: `Bearer ${options.token}` } : {})
-    },
-    body: options.body ? JSON.stringify(options.body) : undefined
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeout ?? 30000);
+  let response;
+  try {
+    response = await fetch(path, {
+      method: options.method || 'GET',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache',
+        ...(options.token ? { Authorization: `Bearer ${options.token}` } : {})
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal
+    });
+  } catch (error) {
+    clearTimeout(timeout);
+    throw new Error(error.name === 'AbortError' ? '请求超时，请检查网络后重试。' : '网络请求失败，请检查服务是否可用。');
+  }
 
-  // 空 body（如 304 / 204）时 response.json() 会抛错，这里容错处理。
-  const text = await response.text();
-  const data = text ? JSON.parse(text) : {};
+  // 反向代理可能返回 HTML 错误页；空 body（304 / 204）同样需要容错，不能直接 JSON.parse。
+  let data = {};
+  try {
+    const text = await response.text();
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = {};
+  } finally {
+    clearTimeout(timeout);
+  }
 
   if (!response.ok) {
-    throw new Error(data.error || '请求失败');
+    throw new Error((data && typeof data === 'object' && data.error) || `请求失败（HTTP ${response.status}）`);
   }
 
   return data;
@@ -1292,6 +1341,10 @@ async function compressImage(file) {
     dataUrl = canvas.toDataURL('image/jpeg', 0.42);
   }
 
+  if (dataUrl.length > maxReferenceImageLength) {
+    throw new Error('参考图压缩后仍然过大，请更换图片后重试。');
+  }
+
   return {
     dataUrl,
     bytes: dataUrlToBytes(dataUrl),
@@ -1310,7 +1363,10 @@ function loadImage(src) {
 }
 
 function dataUrlToBytes(dataUrl) {
-  const base64 = dataUrl.split(',')[1] || '';
+  const text = String(dataUrl || '');
+  const marker = text.indexOf(',');
+  if (!text.startsWith('data:') || marker < 0) return 0;
+  const base64 = text.slice(marker + 1);
   return Math.ceil((base64.length * 3) / 4);
 }
 
@@ -1357,7 +1413,8 @@ function triggerBlobDownload(blob, fileName) {
 }
 
 function imageFileName(job, mimeType = '') {
-  const extension = ({ 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/avif': 'avif', 'image/gif': 'gif', 'image/svg+xml': 'svg' })[mimeType] || 'png';
+  // SVG 可能携带脚本，下载文件统一拒绝 svg 扩展名，降级为 png 命名。
+  const extension = ({ 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/avif': 'avif', 'image/gif': 'gif' })[mimeType] || 'png';
   return `image-studio-${job.id}.${extension}`;
 }
 
@@ -1489,7 +1546,7 @@ function validatePasswordChangeForm(form) {
   if (currentError) return currentError.replace('密码', '当前密码');
   const nextError = validatePasswordValue(sanitizePassword(form.newPassword));
   if (nextError) return nextError.replace('密码', '新密码');
-  if (form.currentPassword === form.newPassword) return '新密码不能和当前密码相同。';
+  if (sanitizePassword(form.currentPassword) === sanitizePassword(form.newPassword)) return '新密码不能和当前密码相同。';
   return '';
 }
 
@@ -1514,6 +1571,9 @@ function validateGenerateForm(form, models) {
   const maxReferenceImages = selected.maxReferenceImages ?? 16;
   if (form.inputImages.length > maxReferenceImages) return `最多上传 ${maxReferenceImages} 张参考图。`;
   if (totalBytes > maxReferenceTotalBytes) return `参考图总大小最多 ${formatBytes(maxReferenceTotalBytes)}。`;
+  if (form.inputImages.some((image) => String(image.dataUrl || '').length > maxReferenceImageLength)) {
+    return '有参考图体积过大，请压缩后重试或更换图片。';
+  }
   return '';
 }
 

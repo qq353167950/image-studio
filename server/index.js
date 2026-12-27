@@ -33,7 +33,8 @@ const defaultAdminPassword = process.env.DEFAULT_ADMIN_PASSWORD || '';
 const maxRunningJobs = positiveInteger(process.env.MAX_RUNNING_JOBS, 2);
 const maxQueuedJobs = positiveInteger(process.env.MAX_QUEUED_JOBS, 64);
 const upstreamTimeoutMs = positiveInteger(process.env.UPSTREAM_TIMEOUT_MS, 300000);
-const magiusTimeoutMs = positiveInteger(process.env.UPSTREAM_TIMEOUT_MS, 310000);
+// Magius 独立超时：未单独配置时跟随全局超时，两者都未设置时默认 310s。
+const magiusTimeoutMs = positiveInteger(process.env.MAGIUS_TIMEOUT_MS, upstreamTimeoutMs || 310000);
 const maxInputImageLength = Number(process.env.MAX_INPUT_IMAGE_LENGTH || 1_400_000);
 const maxInputImagesTotalBytes = Number(process.env.MAX_INPUT_IMAGES_TOTAL_BYTES || 8 * 1024 * 1024);
 const historyRetentionDays = Number(process.env.HISTORY_RETENTION_DAYS || 60);
@@ -53,6 +54,20 @@ app.use('/api', (_req, res, next) => {
 const providers = loadModelConfig();
 
 const missingModelMessage = '请先完成模型配置，或联系管理员配置。';
+
+// 标记为可直接展示给调用方的错误；其余上游原文一律只进日志，不回显。
+function userFacingError(message) {
+  const error = new Error(message);
+  error.userFacing = true;
+  return error;
+}
+
+// 对可能随错误信息外泄的凭据片段做脱敏。
+function redactSecrets(text) {
+  return String(text || '')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
+    .replace(/\b(sk|pk|api)[-_][A-Za-z0-9_-]{8,}\b/gi, '$1-***');
+}
 
 const store = loadStore();
 pruneExpiredJobs();
@@ -79,21 +94,62 @@ app.get('/api/diagnostics/client', requireAuth, requireAdmin, (_req, res) => {
   res.json({ events: clientDiagnostics.slice(-80) });
 });
 
-app.get('/api/models', (req, res) => {
-  const user = verifyToken(req.headers.authorization?.replace(/^Bearer /i, ''));
-  const settings = settingsForUser(user || {});
+app.get('/api/models', requireAuth, (req, res) => {
+  const settings = settingsForUser(req.user);
   res.json({ providers: providers.map((provider) => publicProvider(provider, usesMagius(provider, settings))) });
 });
+
+// 登录失败限流：同一账号/IP 连续失败过多时临时锁定，避免暴力破解。
+const loginFailures = new Map();
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+const LOGIN_LOCK_MS = 10 * 60 * 1000;
+
+function loginThrottleKey(req, username) {
+  return `${req.ip || 'unknown'}|${username}`;
+}
+
+function loginLockedUntil(key, now) {
+  const entry = loginFailures.get(key);
+  if (!entry) return 0;
+  if (entry.lockedUntil && entry.lockedUntil > now) return entry.lockedUntil;
+  if (now - entry.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.delete(key);
+    return 0;
+  }
+  return 0;
+}
+
+function recordLoginFailure(key, now) {
+  const entry = loginFailures.get(key);
+  if (!entry || now - entry.firstAt > LOGIN_WINDOW_MS) {
+    loginFailures.set(key, { firstAt: now, count: 1, lockedUntil: 0 });
+    return;
+  }
+  entry.count += 1;
+  if (entry.count >= LOGIN_MAX_ATTEMPTS) entry.lockedUntil = now + LOGIN_LOCK_MS;
+  loginFailures.set(key, entry);
+}
 
 app.post('/api/auth/login', (req, res) => {
   const credentials = normalizeCredentials(req.body ?? {});
   const validationError = validateCredentials(credentials, { allowAdmin: true });
   if (validationError) return res.status(400).json({ error: validationError });
 
+  const now = Date.now();
+  const throttleKey = loginThrottleKey(req, credentials.username);
+  const lockedUntil = loginLockedUntil(throttleKey, now);
+  if (lockedUntil) {
+    res.setHeader('Retry-After', String(Math.ceil((lockedUntil - now) / 1000)));
+    return res.status(429).json({ error: '尝试次数过多，请稍后再试。' });
+  }
+
   const existing = store.users.find((item) => item.username === credentials.username);
   if (!verifyPassword(existing, credentials.password)) {
+    recordLoginFailure(throttleKey, now);
     return res.status(401).json({ error: '账号或密码不正确。' });
   }
+  loginFailures.delete(throttleKey);
 
   res.json({
     token: createToken(existing),
@@ -163,8 +219,8 @@ app.put('/api/settings', requireAuth, (req, res) => {
   if (validationError) return res.status(400).json({ error: validationError });
 
   const currentSettings = userOwnSettings(req.user);
-  if (isMaskedSecret(normalized.apiKey)) normalized.apiKey = currentSettings.apiKey;
-  if (isMaskedSecret(normalized.grokApiKey)) normalized.grokApiKey = currentSettings.grokApiKey;
+  if (isMaskedSecret(normalized.apiKey, currentSettings.apiKey)) normalized.apiKey = currentSettings.apiKey;
+  if (isMaskedSecret(normalized.grokApiKey, currentSettings.grokApiKey)) normalized.grokApiKey = currentSettings.grokApiKey;
 
   req.user.settings = {
     ...filledSettings({ ...currentSettings, ...normalized }),
@@ -185,8 +241,8 @@ app.put('/api/admin/settings', requireAuth, requireAdmin, (req, res) => {
   if (validationError) return res.status(400).json({ error: validationError });
 
   const currentSettings = adminDefaultSettings();
-  if (isMaskedSecret(normalized.apiKey)) normalized.apiKey = currentSettings.apiKey;
-  if (isMaskedSecret(normalized.grokApiKey)) normalized.grokApiKey = currentSettings.grokApiKey;
+  if (isMaskedSecret(normalized.apiKey, currentSettings.apiKey)) normalized.apiKey = currentSettings.apiKey;
+  if (isMaskedSecret(normalized.grokApiKey, currentSettings.grokApiKey)) normalized.grokApiKey = currentSettings.grokApiKey;
 
   store.settings = {
     ...currentSettings,
@@ -233,18 +289,20 @@ app.post('/api/settings/models', requireAuth, async (req, res) => {
     });
     const bodyText = await response.text();
     const body = parseJsonBody(bodyText);
-    if (response.status === 401 || response.status === 403) throw new Error(`${provider.id === 'grok' ? 'Grok' : 'GPT'} API Key 无效或权限不足。`);
-    if (response.status === 404) throw new Error(`${provider.id === 'grok' ? 'Grok' : 'GPT'} Base URL 无法访问 /v1/models，请检查接口地址。`);
-    if (!response.ok) throw new Error(body?.error?.message || `模型列表获取失败，接口返回 HTTP ${response.status}。`);
+    if (response.status === 401 || response.status === 403) throw userFacingError(`${provider.id === 'grok' ? 'Grok' : 'GPT'} API Key 无效或权限不足。`);
+    if (response.status === 404) throw userFacingError(`${provider.id === 'grok' ? 'Grok' : 'GPT'} Base URL 无法访问 /v1/models，请检查接口地址。`);
+    if (!response.ok) throw userFacingError(`模型列表获取失败，接口返回 HTTP ${response.status}。`);
 
     const models = Array.isArray(body.data) ? body.data.map((item) => item.id).filter(Boolean) : [];
     if (!models.length) return res.status(400).json({ error: '接口已响应，但没有返回可用模型列表。' });
     res.json({ models });
   } catch (error) {
-    const message = /fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|network/i.test(error.message)
-      ? `${provider.id === 'grok' ? 'Grok' : 'GPT'} Base URL 连接失败，请检查接口地址是否正确。`
-      : error.message;
-    res.status(400).json({ error: message });
+    if (error?.userFacing) {
+      return res.status(400).json({ error: error.message });
+    }
+    // 上游原文仅写入服务端日志，不回显给调用方（可能含内部主机、请求 ID 或凭据片段）。
+    console.error('[settings/models] 上游模型列表请求失败：', error?.message || error);
+    res.status(400).json({ error: `${provider.id === 'grok' ? 'Grok' : 'GPT'} 模型列表获取失败，请检查接口地址与密钥后重试。` });
   }
 });
 
@@ -507,7 +565,9 @@ function createJobBatch(user, payload) {
 
   // 同一提示词可一次生成 1-4 张：每张一个独立任务，共享 batchId 便于前端按批展示。
   const imageCount = Math.min(4, Math.max(1, Number.parseInt(payload.imageCount, 10) || 1));
-  if (store.jobs.filter((job) => job.status === 'queued').length + imageCount > maxQueuedJobs) {
+  // 未完成的任务（排队 + 正在运行）都计入配额，避免 running 溢出。
+  const unfinished = store.jobs.filter((job) => job.status === 'queued' || job.status === 'running').length;
+  if (unfinished + imageCount > maxQueuedJobs) {
     return { error: '当前待处理任务较多，请稍后重试。' };
   }
   let storedReferences;
@@ -808,8 +868,13 @@ function maskSecret(value) {
   return `${text.slice(0, 4)}****${text.slice(-4)}`;
 }
 
-function isMaskedSecret(value) {
-  return /^.{0,8}\*{4,}.*/.test(String(value || ''));
+// 只有与「当前已存密钥的掩码输出」完全相等时才视为占位回显，
+// 避免真实 Key 恰好含 **** 被误判成掩码而丢弃新输入。
+function isMaskedSecret(value, current) {
+  const text = String(value || '');
+  if (!text) return false;
+  if (text === String(current || '')) return false;
+  return text === maskSecret(current);
 }
 
 function normalizeUserSettings(payload) {
@@ -827,8 +892,8 @@ function normalizeUserSettings(payload) {
 
 function mergeDraftSettings(baseSettings, draft) {
   const normalized = normalizeUserSettings(draft);
-  if (isMaskedSecret(normalized.apiKey)) normalized.apiKey = baseSettings.apiKey;
-  if (isMaskedSecret(normalized.grokApiKey)) normalized.grokApiKey = baseSettings.grokApiKey;
+  if (isMaskedSecret(normalized.apiKey, baseSettings.apiKey)) normalized.apiKey = baseSettings.apiKey;
+  if (isMaskedSecret(normalized.grokApiKey, baseSettings.grokApiKey)) normalized.grokApiKey = baseSettings.grokApiKey;
   return {
     ...baseSettings,
     ...normalized
@@ -1076,7 +1141,9 @@ async function runGeneration(job) {
       if (!store.jobs.includes(job)) return;
       job.status = 'failed';
       job.progressMessage = '生成失败';
-      job.error = ['TimeoutError', 'AbortError'].includes(error.name) ? '上游请求超时，请稍后重试。' : error.message;
+      job.error = ['TimeoutError', 'AbortError'].includes(error.name)
+        ? '上游请求超时，请稍后重试。'
+        : redactSecrets(error.message);
     }
     job.updatedAt = new Date().toISOString();
     await saveJobState();
@@ -1328,7 +1395,9 @@ async function readImageResponse(response, provider) {
 }
 
 function formatProviderError(providerName, response, data, bodyText, fallback = '') {
-  const upstreamMessage = data?.error?.message || data?.message || fallback || bodyText?.slice(0, 180) || `${providerName} 图片生成失败。`;
+  const rawMessage = data?.error?.message || data?.message || fallback || bodyText?.slice(0, 180) || `${providerName} 图片生成失败。`;
+  // 上游原文可能带内部主机、请求 ID 或凭据片段，展示给用户前先脱敏并截断。
+  const upstreamMessage = redactSecrets(rawMessage).slice(0, 200);
   if (response.status >= 500) return `${providerName} 上游服务暂时异常（HTTP ${response.status}）：${upstreamMessage}`;
   if (response.status === 401 || response.status === 403) return `${providerName} API Key 无效或权限不足。`;
   if (response.status === 404) return `${providerName} 图片接口地址无效，请检查 Base URL。`;

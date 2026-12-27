@@ -15,12 +15,23 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@vitejs/plugin-react": "latest",
-    "concurrently": "latest",
-    "express": "latest",
-    "vite": "latest",
-    "react": "latest",
-    "react-dom": "latest"
+    "@vitejs/plugin-react": "^6.0.3",
+    "concurrently": "^10.0.3",
+    "express": "^5.2.1",
+    "vite": "^8.4.6",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7"
   },
-  "devDependencies": {}
+  "devDependencies": {},
+  "overrides": {
+    "body-parser": "^2.4.0",
+    "qs": "^6.17.2",
+    "proxy-addr": "^2.0.8",
+    "shell-quote": "^1.12.0",
+    "nanoid": "^3.3.18",
+    "postcss": "^8.5.23",
+    "source-map-js": "^1.2.2",
+    "vite": "^8.4.6"
+  }
 }
+

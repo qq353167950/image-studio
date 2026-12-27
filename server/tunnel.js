@@ -1,4 +1,4 @@
-import { spawn, execSync } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, chmodSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,11 +53,12 @@ function ensureBinary() {
   console.log(`[tunnel] 正在下载 cloudflared (${key})…`);
 
   try {
-    // 优先 curl，其次 wget，两者容器里通常都有其一。
+    // 用 execFileSync 传参数数组，避免 shell 拼接路径时被特殊字符注入。
+    const args = ['-fL', '--retry', '3', '-o', target, url];
     try {
-      execSync(`curl -fL --retry 3 -o "${target}" "${url}"`, { stdio: 'inherit' });
+      execFileSync('curl', args, { stdio: 'inherit' });
     } catch {
-      execSync(`wget -O "${target}" "${url}"`, { stdio: 'inherit' });
+      execFileSync('wget', ['-O', target, url], { stdio: 'inherit' });
     }
     chmodSync(target, 0o755);
     console.log('[tunnel] cloudflared 下载完成。');
@@ -83,10 +84,11 @@ export function startTunnel(port) {
   if (!bin) return;
 
   console.log(`[tunnel] 启动 Cloudflare Tunnel，转发至 localhost:${port} …`);
+  // token 通过环境变量传递，避免出现在进程 argv 里被同机其他用户读取。
   const child = spawn(
     bin,
-    ['tunnel', '--no-autoupdate', 'run', '--token', token],
-    { stdio: 'inherit', env: process.env }
+    ['tunnel', '--no-autoupdate', 'run'],
+    { stdio: 'inherit', env: { ...process.env, TUNNEL_TOKEN: token } }
   );
 
   child.on('exit', (code) => {
