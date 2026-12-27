@@ -178,6 +178,19 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
   const [passwordForm, setPasswordForm] = useState({ currentPassword: '', newPassword: '' });
   const [usersOpen, setUsersOpen] = useState(false);
   const [adminUsers, setAdminUsers] = useState([]);
+  // 后端「通用配置」下发的限制值（前端文案/校验跟随）
+  const [limits, setLimits] = useState(() => ({
+    maxReferenceImages: 4,
+    maxReferenceImageLength: 1_400_000,
+    maxReferenceTotalBytes: 8 * 1024 * 1024
+  }));
+  const [runtimeConfigOpen, setRuntimeConfigOpen] = useState(false);
+  const [runtimeConfigFields, setRuntimeConfigFields] = useState([]);
+  const [runtimeConfigValues, setRuntimeConfigValues] = useState({});
+  const [runtimeConfigPath, setRuntimeConfigPath] = useState('');
+  const [runtimeConfigError, setRuntimeConfigError] = useState('');
+  const [runtimeConfigFieldErrors, setRuntimeConfigFieldErrors] = useState({});
+  const [runtimeConfigSaving, setRuntimeConfigSaving] = useState(false);
   const [availableModels, setAvailableModels] = useState([]);
   const [downloadingIds, setDownloadingIds] = useState([]);
   const touchActivationAtRef = useRef(0);
@@ -197,13 +210,15 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
   const previewBatch = currentBatch;
   const generating = submittingJob || Boolean(currentBatch?.some((job) => job.status === 'queued' || job.status === 'running'));
   const referenceSummary = form.inputImages.length
-    ? `已添加 ${form.inputImages.length} 张参考图，最多 ${maxReferenceImages} 张；总大小上限 ${formatBytes(maxReferenceTotalBytes)}，当前约 ${formatBytes(form.inputImages.reduce((total, image) => total + Number(image.bytes || dataUrlToBytes(image.dataUrl)), 0))}。`
+    ? `已添加 ${form.inputImages.length} 张参考图，最多 ${maxReferenceImages} 张；总大小上限 ${formatBytes(limits.maxReferenceTotalBytes)}，当前约 ${formatBytes(form.inputImages.reduce((total, image) => total + Number(image.bytes || dataUrlToBytes(image.dataUrl)), 0))}。`
     : '';
 
   async function loadProviders() {
     const data = await api('/api/models', { token });
     const nextModels = (data.providers || []).filter((model) => model.id === 'gpt');
     setModels(nextModels);
+    // 限制值来自后端「通用配置」，前端文案与校验跟随同步。
+    if (data.limits) setLimits(data.limits);
     // 异步任务协议只支持 Images 调用方式，后端会自动回落到 generations，无需前端干预。
   }
 
@@ -288,7 +303,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
     if (submittingRef.current) return;
     setToast('');
 
-    const validationError = validateGenerateForm(form, models);
+    const validationError = validateGenerateForm(form, models, limits);
     if (validationError) {
       setToast(validationError);
       return;
@@ -426,6 +441,39 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
     }
   }
 
+  async function openRuntimeConfig() {
+    settingsRequestRef.current += 1;
+    setSettingsOpen(false);
+    setPasswordOpen(false);
+    setUsersOpen(false);
+    setRuntimeConfigOpen(true);
+    setRuntimeConfigError('');
+    try {
+      const data = await api('/api/admin/runtime-config', { token });
+      setRuntimeConfigFields(data.fields || []);
+      setRuntimeConfigValues(Object.fromEntries((data.fields || []).map((f) => [f.key, f.value])));
+      setRuntimeConfigPath(data.path || '');
+    } catch (error) {
+      setRuntimeConfigError(error.message);
+    }
+  }
+
+  async function saveRuntimeConfigForm(values) {
+    setRuntimeConfigSaving(true);
+    setRuntimeConfigError('');
+    setRuntimeConfigFieldErrors({});
+    try {
+      const data = await api('/api/admin/runtime-config', { method: 'PUT', token, body: values });
+      setRuntimeConfigValues({ ...data.values });
+      setToast('通用配置已保存，立即生效');
+    } catch (error) {
+      if (error.details) setRuntimeConfigFieldErrors(error.details);
+      setRuntimeConfigError(error.message);
+    } finally {
+      setRuntimeConfigSaving(false);
+    }
+  }
+
   async function handleDeleteUser(userId) {
     try {
       await api(`/api/admin/users/${userId}`, { method: 'DELETE', token });
@@ -503,7 +551,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
       }
 
       const compressedImages = await Promise.all(selectedFiles.map(async (file) => {
-        const compressed = await compressImage(file);
+        const compressed = await compressImage(file, limits);
         return {
           id: createDiagnosticId(),
           dataUrl: compressed.dataUrl,
@@ -525,7 +573,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
         for (const image of compressedImages) {
           if (acceptedImages.length >= room) break;
           const imageBytes = Number(image.bytes || dataUrlToBytes(image.dataUrl));
-          if (nextBytes + imageBytes > maxReferenceTotalBytes) break;
+          if (nextBytes + imageBytes > limits.maxReferenceTotalBytes) break;
           acceptedImages.push(image);
           nextBytes += imageBytes;
         }
@@ -540,7 +588,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
       });
 
       if (!added) {
-        setToast(`参考图总大小最多 ${formatBytes(maxReferenceTotalBytes)}，请删除部分参考图后再上传。`);
+        setToast(`参考图总大小最多 ${formatBytes(limits.maxReferenceTotalBytes)}，请删除部分参考图后再上传。`);
         return;
       }
       setToast(added < totalCompressed || files.length > selectedFiles.length ? `已添加 ${added} 张，数量或总大小达到上限。` : '参考图已压缩并添加');
@@ -601,6 +649,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
             : <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openHistory)} onClick={() => runTopbarAction(openHistory)}>历史记录</button>}
           <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, () => openSettings('user'))} onClick={() => runTopbarAction(() => openSettings('user'))}>模型配置</button>
           {user.role === 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openUsersPanel)} onClick={() => runTopbarAction(openUsersPanel)}>用户管理</button> : null}
+          {user.role === 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openRuntimeConfig)} onClick={() => runTopbarAction(openRuntimeConfig)}>通用配置</button> : null}
           {user.role !== 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openPasswordSettings)} onClick={() => runTopbarAction(openPasswordSettings)}>修改密码</button> : null}
           <button type="button" onClick={onLogout}>退出</button>
         </div>
@@ -638,6 +687,19 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
           passwordForm={passwordForm}
           setPasswordForm={setPasswordForm}
           onChangePassword={handleChangePassword}
+        />
+      ), document.body) : null}
+
+      {runtimeConfigOpen ? createPortal((
+        <RuntimeConfigDialog
+          fields={runtimeConfigFields}
+          values={runtimeConfigValues}
+          path={runtimeConfigPath}
+          error={runtimeConfigError}
+          fieldErrors={runtimeConfigFieldErrors}
+          saving={runtimeConfigSaving}
+          onSave={saveRuntimeConfigForm}
+          onClose={() => setRuntimeConfigOpen(false)}
         />
       ), document.body) : null}
 
@@ -696,7 +758,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
                 <input type="file" accept="image/*" multiple onChange={handleReferenceUpload} />
                 <span>{form.inputImages.length ? `继续添加参考图（${form.inputImages.length}/${maxReferenceImages}）` : '上传参考图'}</span>
               </label>
-              <p className="reference-info">最多上传 {maxReferenceImages} 张参考图，合计不超过 {formatBytes(maxReferenceTotalBytes)}。实际支持张数取决于模型服务商。</p>
+              <p className="reference-info">最多上传 {maxReferenceImages} 张参考图，合计不超过 {formatBytes(limits.maxReferenceTotalBytes)}。实际支持张数取决于模型服务商。</p>
               {referenceSummary ? <p className="reference-info">{referenceSummary}</p> : null}
             </>
           ) : null}
@@ -1223,6 +1285,61 @@ function ConfirmDialog({ group, user, onCancel, onConfirm }) {
   );
 }
 
+function RuntimeConfigDialog({ fields, values, path, error, fieldErrors, saving, onSave, onClose }) {
+  const dialogRef = useDialog(true, onClose);
+  const [draft, setDraft] = useState(values || {});
+  const [localErrors, setLocalErrors] = useState({});
+
+  useEffect(() => { setDraft(values || {}); }, [values]);
+
+  function setField(key, raw) {
+    setDraft((current) => ({ ...current, [key]: raw }));
+    setLocalErrors((current) => { const next = { ...current }; delete next[key]; return next; });
+  }
+
+  function handleSubmit(event) {
+    event.preventDefault();
+    if (saving) return;
+    onSave?.(draft);
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose} ref={dialogRef} role="dialog" aria-modal="true" aria-label="通用配置" tabIndex={-1}>
+      <div className="settings-modal" onClick={(event) => event.stopPropagation()}>
+        <form className="settings-card" onSubmit={handleSubmit}>
+          <div className="section-head">
+            <h2>通用配置</h2>
+            <span>运行时参数</span>
+          </div>
+          <p className="muted compact">修改后立即生效，不需要重启服务。配置保存在 {path || 'config/runtime-config.json'}。</p>
+          {error ? <p className="settings-error" role="alert">{error}</p> : null}
+          <div className="settings-grid">
+            {fields.map((field) => {
+              const fieldError = localErrors[field.key] || fieldErrors?.[field.key];
+              return (
+                <label className="field full" key={field.key}>
+                  <span>{field.label} <code className="config-env">{field.env}</code></span>
+                  <input
+                    type="number"
+                    value={draft[field.key] ?? ''}
+                    onChange={(event) => setField(field.key, event.target.value)}
+                  />
+                  <span className="field-hint">{field.hint}</span>
+                  {fieldError ? <span className="field-error">{fieldError}</span> : null}
+                </label>
+              );
+            })}
+          </div>
+          <div className="settings-actions">
+            <button className="ghost" type="button" disabled={saving} onClick={onClose}>关闭</button>
+            <button className="primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存配置'}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 function UsersPanel({ users, onClose, onDelete, passwordForm, setPasswordForm, onChangePassword }) {
   const dialogRef = useDialog(true, onClose);
   const [tab, setTab] = useState('users');
@@ -1458,7 +1575,7 @@ function fileToDataUrl(file) {
   });
 }
 
-async function compressImage(file) {
+async function compressImage(file, limits = {}) {
   if (!file.type.startsWith('image/')) {
     throw new Error('请上传图片文件。');
   }
@@ -1497,7 +1614,7 @@ async function compressImage(file) {
     dataUrl = canvas.toDataURL('image/jpeg', 0.42);
   }
 
-  if (dataUrl.length > maxReferenceImageLength) {
+  if (dataUrl.length > (limits.maxReferenceImageLength || maxReferenceImageLength)) {
     throw new Error('参考图压缩后仍然过大，请更换图片后重试。');
   }
 
@@ -1706,7 +1823,7 @@ function validatePasswordChangeForm(form) {
   return '';
 }
 
-function validateGenerateForm(form, models) {
+function validateGenerateForm(form, models, limits = {}) {
   const prompt = form.prompt.trim();
   const selected = models.find((model) => model.id === form.providerId);
   if (!form.providerId) return '请选择模型入口。';
@@ -1723,8 +1840,8 @@ function validateGenerateForm(form, models) {
   const totalBytes = form.inputImages.reduce((total, image) => total + Number(image.bytes || dataUrlToBytes(image.dataUrl)), 0);
   const maxReferenceImages = selected.maxReferenceImages ?? 4;
   if (form.inputImages.length > maxReferenceImages) return `最多上传 ${maxReferenceImages} 张参考图。`;
-  if (totalBytes > maxReferenceTotalBytes) return `参考图总大小最多 ${formatBytes(maxReferenceTotalBytes)}。`;
-  if (form.inputImages.some((image) => String(image.dataUrl || '').length > maxReferenceImageLength)) {
+  if (totalBytes > (limits.maxReferenceTotalBytes || maxReferenceTotalBytes)) return `参考图总大小最多 ${formatBytes(limits.maxReferenceTotalBytes || maxReferenceTotalBytes)}。`;
+  if (form.inputImages.some((image) => String(image.dataUrl || '').length > (limits.maxReferenceImageLength || maxReferenceImageLength))) {
     return '有参考图体积过大，请压缩后重试或更换图片。';
   }
   return '';

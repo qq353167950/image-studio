@@ -12,6 +12,7 @@ import { encryptPassword, decryptPassword } from './password-crypto.js';
 import { generateMagiusImage, magiusReferenceLimit, tasksEndpoint } from './magius.js';
 import { assertPublicEndpoint, downloadRemoteImage } from './remote-image.js';
 import { decodeDataImage, detectImageType, readImage, removeUnusedImages, saveImage } from './image-storage.js';
+import { loadRuntimeConfig, getRuntimeConfig, saveRuntimeConfig, runtimeConfigFields, runtimeConfigFilePath } from './runtime-config.js';
 
 const app = express();
 // 关闭 ETag，避免 GET API 返回 304 让前端拿到空 body 而解析失败（弹窗打不开）。
@@ -34,17 +35,17 @@ const tokenSecret = loadTokenSecret();
 // 密码可逆存储（管理员可在用户管理里查看），密钥独立存放，不进仓库。
 const passwordKey = loadPasswordKey();
 const defaultAdminPassword = process.env.DEFAULT_ADMIN_PASSWORD || '';
-const maxRunningJobs = positiveInteger(process.env.MAX_RUNNING_JOBS, 2);
-const maxQueuedJobs = positiveInteger(process.env.MAX_QUEUED_JOBS, 64);
-const upstreamTimeoutMs = positiveInteger(process.env.UPSTREAM_TIMEOUT_MS, 300000);
-// Magius 独立超时：未单独配置时跟随全局超时，两者都未设置时默认 310s。
-const magiusTimeoutMs = positiveInteger(process.env.MAGIUS_TIMEOUT_MS, upstreamTimeoutMs || 310000);
-const maxInputImageLength = Number(process.env.MAX_INPUT_IMAGE_LENGTH || 1_400_000);
 // 参考图数量上限：图生图统一最多 4 张（与 Magius 限制一致）。
 const maxReferenceImageCount = 4;
-const maxInputImagesTotalBytes = Number(process.env.MAX_INPUT_IMAGES_TOTAL_BYTES || 8 * 1024 * 1024);
-const historyRetentionDays = Number(process.env.HISTORY_RETENTION_DAYS || 60);
-const historyRetentionMs = historyRetentionDays * 24 * 60 * 60 * 1000;
+// 可热生效的运行时配置（管理后台「通用配置」可改），见 server/runtime-config.js
+loadRuntimeConfig();
+const maxRunningJobs = () => getRuntimeConfig().maxRunningJobs;
+const maxQueuedJobs = () => getRuntimeConfig().maxQueuedJobs;
+const upstreamTimeoutMs = () => getRuntimeConfig().upstreamTimeoutMs;
+const magiusTimeoutMs = () => getRuntimeConfig().magiusTimeoutMs;
+const maxInputImageLength = () => getRuntimeConfig().maxInputImageLength;
+const maxInputImagesTotalBytes = () => getRuntimeConfig().maxInputImagesTotalBytes;
+const historyRetentionMs = () => getRuntimeConfig().historyRetentionDays * 24 * 60 * 60 * 1000;
 const runningJobs = new Set();
 const jobSubscribers = new Map();
 const clientDiagnostics = [];
@@ -102,7 +103,15 @@ app.get('/api/diagnostics/client', requireAuth, requireAdmin, (_req, res) => {
 
 app.get('/api/models', requireAuth, (req, res) => {
   const settings = settingsForUser(req.user);
-  res.json({ providers: providers.map((provider) => publicProvider(provider, usesMagius(provider, settings))) });
+  // 一并下发前端要用的运行时限制，前端文案/校验跟随「通用配置」变化。
+  res.json({
+    providers: providers.map((provider) => publicProvider(provider, usesMagius(provider, settings))),
+    limits: {
+      maxReferenceImages: maxReferenceImageCount,
+      maxReferenceImageLength: maxInputImageLength(),
+      maxReferenceTotalBytes: maxInputImagesTotalBytes()
+    }
+  });
 });
 
 // 登录失败限流：同一账号/IP 连续失败过多时临时锁定，避免暴力破解。
@@ -261,6 +270,29 @@ app.put('/api/settings', requireAuth, async (req, res) => {
   saveStore();
 
   res.json({ settings: publicSettings(req.user.settings) });
+});
+
+// 通用配置（运行时参数）：保存后立即生效，不需要重启。
+app.get('/api/admin/runtime-config', requireAuth, requireAdmin, (_req, res) => {
+  const values = getRuntimeConfig();
+  const fields = runtimeConfigFields().map((field) => ({
+    key: field.key,
+    env: field.env,
+    label: field.label,
+    hint: field.hint,
+    value: values[field.key]
+  }));
+  res.json({ fields, path: runtimeConfigFilePath() });
+});
+
+app.put('/api/admin/runtime-config', requireAuth, requireAdmin, (req, res) => {
+  try {
+    const saved = saveRuntimeConfig(req.body ?? {});
+    res.json({ ok: true, values: saved });
+  } catch (error) {
+    if (error?.details) return res.status(400).json({ error: '配置校验失败，请检查填写内容。', details: error.details });
+    res.status(400).json({ error: error?.message || '保存失败。' });
+  }
 });
 
 app.get('/api/admin/settings', requireAuth, requireAdmin, (_req, res) => {
@@ -584,13 +616,13 @@ function createJobBatch(user, payload) {
     return { error: '最多上传 ' + referenceLimit + ' 张参考图。' };
   }
 
-  if (inputImages.some((image) => String(image.dataUrl || image).length > maxInputImageLength)) {
+  if (inputImages.some((image) => String(image.dataUrl || image).length > maxInputImageLength())) {
     return { error: '参考图仍然过大，请压缩后再上传。' };
   }
 
   const totalInputImageBytes = inputImages.reduce((total, image) => total + dataUrlToApproxBytes(image.dataUrl), 0);
-  if (totalInputImageBytes > maxInputImagesTotalBytes) {
-    return { error: `参考图总大小不能超过 ${formatBytes(maxInputImagesTotalBytes)}，请删除部分参考图后再提交。` };
+  if (totalInputImageBytes > maxInputImagesTotalBytes()) {
+    return { error: `参考图总大小不能超过 ${formatBytes(maxInputImagesTotalBytes())}，请删除部分参考图后再提交。` };
   }
 
   if (inputImages.some(({ dataUrl }) => !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/i.test(dataUrl))) {
@@ -609,7 +641,7 @@ function createJobBatch(user, payload) {
   const imageCount = Math.min(4, Math.max(1, Number.parseInt(payload.imageCount, 10) || 1));
   // 未完成的任务（排队 + 正在运行）都计入配额，避免 running 溢出。
   const unfinished = store.jobs.filter((job) => job.status === 'queued' || job.status === 'running').length;
-  if (unfinished + imageCount > maxQueuedJobs) {
+  if (unfinished + imageCount > maxQueuedJobs()) {
     return { error: '当前待处理任务较多，请稍后重试。' };
   }
   let storedReferences;
@@ -767,7 +799,7 @@ function writeStore(value) {
 }
 
 function pruneExpiredJobs() {
-  const cutoff = Date.now() - historyRetentionMs;
+  const cutoff = Date.now() - historyRetentionMs();
   const previous = store.jobs;
   store.jobs = store.jobs.filter((job) => {
     if (job.status === 'queued' || job.status === 'running') return true;
@@ -1153,7 +1185,7 @@ function resumeRunningJobs() {
 
 function pumpQueue() {
   for (const job of store.jobs) {
-    if (runningJobs.size >= maxRunningJobs) break;
+    if (runningJobs.size >= maxRunningJobs()) break;
     if (job.status === 'queued') void runGeneration(job).catch((error) => console.error('任务状态写入失败', error.message));
   }
 }
@@ -1250,7 +1282,7 @@ async function generateOpenAiImage(job, provider, settings) {
     const model = resolvedValue(settings.generationModel, provider.defaultGenerationModel, process.env.DEFAULT_GPT_IMAGE_MODEL);
     assertModel(model, 'Images 模型');
     const baseUrl = resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL);
-    return generateMagiusImage({ model, prompt: job.prompt, size: sizeForJob(job) }, apiKey, magiusTimeoutMs, baseUrl);
+    return generateMagiusImage({ model, prompt: job.prompt, size: sizeForJob(job) }, apiKey, magiusTimeoutMs(), baseUrl);
   }
 
   const method = resolveOpenAiTextMethod(job, provider, settings);
@@ -1279,7 +1311,7 @@ async function generateOpenAiImage(job, provider, settings) {
   const endpoint = routeFromBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL), '/v1/images/generations');
   const response = await fetch(endpoint, {
     method: 'POST',
-    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    signal: AbortSignal.timeout(upstreamTimeoutMs()),
     redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -1315,7 +1347,7 @@ async function generateOpenAiImageEdit(job, provider, settings, apiKey) {
 
   const response = await fetch(routeFromBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL), '/v1/images/edits'), {
     method: 'POST',
-    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    signal: AbortSignal.timeout(upstreamTimeoutMs()),
     redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`
@@ -1352,7 +1384,7 @@ async function generateOpenAiResponsesImage(job, provider, settings, apiKey) {
   const endpoint = routeFromBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL), '/v1/responses');
   const response = await fetch(endpoint, {
     method: 'POST',
-    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    signal: AbortSignal.timeout(upstreamTimeoutMs()),
     redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -1394,7 +1426,7 @@ async function generateOpenAiChatImage(job, provider, settings, apiKey) {
   const endpoint = routeFromBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL), '/v1/chat/completions');
   const response = await fetch(endpoint, {
     method: 'POST',
-    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    signal: AbortSignal.timeout(upstreamTimeoutMs()),
     redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -1432,7 +1464,7 @@ async function generateXaiImage(job, provider, settings) {
   const endpoint = routeFromBaseUrl(resolvedValue(settings.grokBaseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GROK_BASE_URL), '/v1/images/generations');
   const response = await fetch(endpoint, {
     method: 'POST',
-    signal: AbortSignal.timeout(upstreamTimeoutMs),
+    signal: AbortSignal.timeout(upstreamTimeoutMs()),
     redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`,
