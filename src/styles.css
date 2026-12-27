@@ -445,6 +445,16 @@ button,
   padding: 0;
 }
 
+/* 模型配置弹窗：我的配置 / 默认配置 切换 */
+.settings-tabs {
+  margin-bottom: 2px;
+}
+
+.settings-tabs button {
+  min-height: 40px;
+  font-size: 13px;
+}
+
 .settings-card .section-head {
   margin-bottom: 2px;
 }

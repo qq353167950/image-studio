@@ -349,24 +349,33 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
     }
   }
 
-  async function openSettings(mode) {
+  async function loadSettingsFor(mode) {
     const requestId = ++settingsRequestRef.current;
-    setSettingsOpen(false);
-    setPasswordOpen(false);
-    setUsersOpen(false);
     setToast('正在读取模型配置…');
-
     try {
       const data = await api(mode === 'admin' ? '/api/admin/settings' : '/api/settings', { token });
       if (settingsRequestRef.current !== requestId) return;
       setSettingsMode(mode);
       setSettings(gptSettings(data.settings));
       setAvailableModels([]);
-      setSettingsOpen(true);
       setToast('');
     } catch (error) {
       if (settingsRequestRef.current === requestId) setToast(error.message);
     }
+  }
+
+  async function openSettings(mode) {
+    settingsRequestRef.current += 1;
+    setSettingsOpen(false);
+    setPasswordOpen(false);
+    setUsersOpen(false);
+    await loadSettingsFor(mode);
+    setSettingsOpen(true);
+  }
+
+  function switchSettingsMode(mode) {
+    if (mode === settingsMode) return;
+    loadSettingsFor(mode);
   }
 
   async function openUsersPanel() {
@@ -542,7 +551,6 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
             ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, () => setView('studio'))} onClick={() => runTopbarAction(() => setView('studio'))}>返回工作台</button>
             : <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openHistory)} onClick={() => runTopbarAction(openHistory)}>历史记录</button>}
           <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, () => openSettings('user'))} onClick={() => runTopbarAction(() => openSettings('user'))}>模型配置</button>
-          {user.role === 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, () => openSettings('admin'))} onClick={() => runTopbarAction(() => openSettings('admin'))}>默认模型配置</button> : null}
           {user.role === 'admin' ? <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openUsersPanel)} onClick={() => runTopbarAction(openUsersPanel)}>用户管理</button> : null}
           <button type="button" onTouchEnd={(event) => runTopbarTouchAction(event, openPasswordSettings)} onClick={() => runTopbarAction(openPasswordSettings)}>修改密码</button>
           <button type="button" onClick={onLogout}>退出</button>
@@ -555,6 +563,8 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
           setSettings={setSettings}
           availableModels={availableModels}
           mode={settingsMode}
+          isAdmin={user.role === 'admin'}
+          onModeChange={switchSettingsMode}
           onFetchModels={handleFetchModels}
           onSubmit={handleSaveSettings}
           onClose={() => setSettingsOpen(false)}
@@ -815,7 +825,7 @@ function ReferenceGrid({ images, token = '', onOpen, onRemove, readonly = false 
   );
 }
 
-function SettingsDialog({ inline = false, settings, setSettings, availableModels, mode, onFetchModels, onSubmit, onClose }) {
+function SettingsDialog({ inline = false, settings, setSettings, availableModels, mode, isAdmin, onModeChange, onFetchModels, onSubmit, onClose }) {
   const [keyVisible, setKeyVisible] = useState(false);
 
   function handleClose(event) {
@@ -828,9 +838,15 @@ function SettingsDialog({ inline = false, settings, setSettings, availableModels
       <div className={inline ? 'settings-modal inline-settings-panel' : 'settings-modal'} onClick={(event) => event.stopPropagation()}>
         <form className="settings-card" onSubmit={(event) => event.preventDefault()}>
           <div className="section-head">
-            <h2>{mode === 'admin' ? '默认模型配置' : '模型配置'}</h2>
+            <h2>模型配置</h2>
             <span>GPT</span>
           </div>
+          {isAdmin ? (
+            <div className="segmented settings-tabs">
+              <button className={mode === 'user' ? 'active' : ''} type="button" onClick={() => onModeChange('user')}>我的配置</button>
+              <button className={mode === 'admin' ? 'active' : ''} type="button" onClick={() => onModeChange('admin')}>默认配置</button>
+            </div>
+          ) : null}
           <p className="muted compact">
             {mode === 'admin' ? '这里配置所有用户默认使用的模型服务。用户自己的模型配置会优先于默认配置。' : '未填写时会使用管理员默认配置；默认配置不可用时，生成任务会提示你自行配置或通知管理员。'}
           </p>
@@ -840,14 +856,11 @@ function SettingsDialog({ inline = false, settings, setSettings, availableModels
               <input value={settings.baseUrl} placeholder="https://api.openai.com/v1" onChange={(event) => setSettings({ ...settings, baseUrl: event.target.value })} />
             </label>
             <SecretInput label="GPT API Key" value={settings.apiKey} placeholder="sk-..." visible={keyVisible} onToggle={() => setKeyVisible((current) => !current)} onChange={(value) => setSettings({ ...settings, apiKey: value })} />
-            <ModelInput label="Images 模型" value={settings.generationModel} placeholder="gpt-image-2.6" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, generationModel: value })} />
-            <ModelInput label="Edits 模型" value={settings.editModel} placeholder="gpt-image-2.6" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, editModel: value })} />
-            <ModelInput label="Responses 模型" value={settings.responsesModel} placeholder="gpt-5.4-mini" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, responsesModel: value })} />
-            <ModelInput label="Chat 模型" value={settings.chatModel} placeholder="gpt-5.4-mini" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, chatModel: value })} />
+            <ModelInput label="模型" value={settings.generationModel} placeholder="gpt-image-2.6" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, generationModel: value })} />
           </div>
           <div className="settings-actions">
             <button className="ghost" type="button" onClick={handleClose}>关闭</button>
-            <button className="primary" type="button" onClick={onSubmit}>保存 GPT {mode === 'admin' ? '默认配置' : '配置'}</button>
+            <button className="primary" type="button" onClick={onSubmit}>保存{mode === 'admin' ? '默认配置' : '配置'}</button>
           </div>
         </form>
       </div>
@@ -1553,10 +1566,7 @@ function gptSettings(settings = {}) {
   return {
     baseUrl: settings.baseUrl || '',
     apiKey: settings.apiKey || '',
-    generationModel: settings.generationModel || '',
-    editModel: settings.editModel || '',
-    responsesModel: settings.responsesModel || '',
-    chatModel: settings.chatModel || ''
+    generationModel: settings.generationModel || ''
   };
 }
 
