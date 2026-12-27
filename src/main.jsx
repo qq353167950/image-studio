@@ -34,12 +34,7 @@ if (typeof document !== 'undefined' && !document.getElementById('mobile-layout-r
   document.head.appendChild(style);
 }
 
-const methods = [
-  { value: 'auto', label: '自动' },
-  { value: 'generations', label: 'Images' },
-  { value: 'responses', label: 'Responses' },
-  { value: 'chat', label: 'Chat' }
-];
+// 后端按已配置的模型自动选择调用方式（generations / responses / chat），前端不再暴露协议选择。
 const maxReferenceTotalBytes = 8 * 1024 * 1024;
 // 服务端 MAX_INPUT_IMAGE_LENGTH 默认 1_400_000（data URL 字符串长度）。
 const maxReferenceImageLength = 1_400_000;
@@ -168,7 +163,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
     prompt: '',
     providerId: 'gpt',
     generationType: 'text-to-image',
-    method: 'generations',
+    method: 'auto',
     ratio: '1:1',
     resolution: '1k',
     imageCount: 1,
@@ -187,9 +182,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
     const data = await api('/api/models', { token });
     const nextModels = (data.providers || []).filter((model) => model.id === 'gpt');
     setModels(nextModels);
-    if (nextModels[0]?.magius) {
-      setForm((current) => ['responses', 'chat'].includes(current.method) ? { ...current, method: 'generations' } : current);
-    }
+    // Magius 只支持 Images 协议，后端会自动回落到 generations，无需前端干预。
   }
 
   useEffect(() => {
@@ -603,7 +596,6 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
           </div>
 
           <GenerationTypePicker models={models} form={form} setForm={setForm} />
-          <MethodPicker models={models} form={form} setForm={setForm} />
 
           <label className="field">
             <span>提示词</span>
@@ -611,12 +603,14 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
           </label>
 
           <GenerationSizePicker form={form} selected={selectedProvider} onChange={(patch) => setForm((current) => ({ ...current, ...patch }))} />
-          <label className="field">
+          <div className="field">
             <span>生成数量</span>
-            <select value={form.imageCount} onChange={(event) => setForm({ ...form, imageCount: Number(event.target.value) })}>
-              {[1, 2, 3, 4].map((count) => <option key={count} value={count}>{count} 张</option>)}
-            </select>
-          </label>
+            <div className="number-stepper" role="group" aria-label="生成数量">
+              <button type="button" aria-label="减少生成数量" disabled={Number(form.imageCount) <= 1} onClick={() => setForm((current) => ({ ...current, imageCount: Math.max(1, Number(current.imageCount) - 1) }))}>−</button>
+              <span className="number-stepper-value" aria-live="polite">{form.imageCount} 张</span>
+              <button type="button" aria-label="增加生成数量" disabled={Number(form.imageCount) >= 4} onClick={() => setForm((current) => ({ ...current, imageCount: Math.min(4, Number(current.imageCount) + 1) }))}>＋</button>
+            </div>
+          </div>
 
           {form.generationType === 'image-to-image' ? (
             <>
@@ -817,25 +811,6 @@ function ReferenceGrid({ images, token = '', onOpen, onRemove, readonly = false 
           {!readonly ? <button className="reference-remove" type="button" aria-label="删除参考图" onClick={() => onRemove(image.id)}>×</button> : null}
         </div>
       ))}
-    </div>
-  );
-}
-
-function MethodPicker({ models, form, setForm }) {
-  const selected = models.find((model) => model.id === form.providerId);
-
-  if (form.generationType === 'image-to-image') return null;
-
-  return (
-    <div className="segmented four">
-      {methods.map((method) => {
-        const disabled = method.value === 'responses' ? !selected?.supportsResponses : method.value === 'chat' ? !selected?.supportsChatCompletions : false;
-        return (
-          <button key={method.value} className={form.method === method.value ? 'active' : ''} type="button" disabled={disabled} onClick={() => setForm({ ...form, method: method.value })}>
-            {method.label}
-          </button>
-        );
-      })}
     </div>
   );
 }
@@ -1560,9 +1535,6 @@ function validateGenerateForm(form, models) {
   if (form.generationType === 'image-to-image' && !form.inputImages.length) return '请先上传参考图。';
   if (!prompt) return '请先输入提示词再开始生成。';
   if (prompt.length > 600) return '提示词最长 600 字。';
-  if (!['auto', 'generations', 'responses', 'chat'].includes(form.method)) return '请选择正确的调用方式。';
-  if (form.generationType === 'text-to-image' && form.method === 'responses' && !selected.supportsResponses) return '当前模型入口不支持 Responses 调用方式。';
-  if (form.generationType === 'text-to-image' && form.method === 'chat' && !selected.supportsChatCompletions) return '当前模型入口不支持 Chat 调用方式。';
   const sizeError = validateGenerationSize(form, selected);
   if (sizeError) return sizeError;
   const imageCount = Number(form.imageCount);

@@ -55,7 +55,13 @@ export function GenerationSizePicker({ form, selected, onChange }) {
         <label className="field">
           <span>图片比例</span>
           <select value={form.ratio} onChange={(event) => onChange({ ratio: event.target.value })}>
-            {ratios.map(({ value, label }) => <option key={value} value={value} disabled={!supportsRatio(selected, form.generationType, value)}>{label}</option>)}
+            {ratios.map(({ value, label }) => {
+              const usable = supportsRatio(selected, form.generationType, value);
+              const displayLabel = value === 'original' && form.generationType !== 'image-to-image'
+                ? '自定义（跟随原图比例，仅图生图可用）'
+                : label;
+              return <option key={value} value={value} disabled={!usable}>{displayLabel}</option>;
+            })}
           </select>
         </label>
       </div>

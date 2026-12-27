@@ -990,6 +990,48 @@ button,
   font-weight: 800;
 }
 
+/* 生成数量：左右加减步进器 */
+.number-stepper {
+  display: inline-grid;
+  grid-template-columns: 44px minmax(72px, 1fr) 44px;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 220px;
+  padding: 6px;
+  border: 1px solid rgba(226, 232, 240, 0.72);
+  border-radius: 18px;
+  background: rgba(241, 245, 249, 0.72);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.number-stepper button {
+  min-height: 38px;
+  border-radius: 12px;
+  color: #475569;
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: inset 0 0 0 1px rgba(226, 232, 240, 0.9);
+  cursor: pointer;
+}
+
+.number-stepper button:hover:not(:disabled) {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 1);
+}
+
+.number-stepper button:disabled {
+  cursor: not-allowed;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.4);
+}
+
+.number-stepper-value {
+  text-align: center;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
 .actions {
   display: flex;
   flex-wrap: wrap;
