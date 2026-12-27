@@ -100,10 +100,16 @@ async function createFixture(t, legacy, magius = false) {
 
   // 请求通过 HTTP 内存流经过 Express，测试不会监听端口或访问真实上游。
   const baseUrl = magius ? 'https://img.magius-wing.me/v1' : 'https://image-upstream.test/v1';
+  // 备用供应商：主上游 5xx 时用于验证故障顺延（见「主上游失败时按顺序顺延到备用供应商」用例）。
+  const fallbackUrls = ['https://backup-one.test/v1', 'https://backup-two.test/v1'];
+  const allowedPrefixes = [baseUrl + '/', ...fallbackUrls.map((url) => url + '/')];
   const magiusTasks = new Map();
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.ok(String(url).startsWith(baseUrl + '/'), '上游必须使用本地模拟域名');
-    const path = new URL(url).pathname;
+    const requestUrl = String(url);
+    assert.ok(allowedPrefixes.some((prefix) => requestUrl.startsWith(prefix)), '上游必须使用本地模拟域名');
+    // 备用供应商的 URL 去掉域名后路径与主上游一致（/v1/...），因此 pathname 直接复用。
+    const path = new URL(requestUrl).pathname;
+    const host = new URL(requestUrl).host;
     const key = new Headers(options.headers).get('authorization');
     let body = options.body ? {} : null;
     if (options.body instanceof FormData) {
@@ -115,7 +121,17 @@ async function createFixture(t, legacy, magius = false) {
     } else if (typeof options.body === 'string') {
       body = JSON.parse(options.body);
     }
-    requests.push({ path, key, body, redirect: options.redirect });
+    requests.push({ path, host, key, body, redirect: options.redirect });
+    // 主上游模拟 503 驱动顺延；「primary + backup-one 都 503」再驱动顺延到第二个备用。
+    if (host === 'image-upstream.test' && ['主上游 500 顺延到备用', '备用逐级顺延', '全部上游失败'].includes(body?.prompt)) {
+      return Response.json({ error: { message: 'upstream temporarily unavailable' } }, { status: 503 });
+    }
+    if (host === 'backup-one.test' && ['备用逐级顺延', '全部上游失败'].includes(body?.prompt)) {
+      return Response.json({ error: { message: 'backup one temporarily unavailable' } }, { status: 502 });
+    }
+    if (host === 'backup-two.test' && body?.prompt === '全部上游失败') {
+      return Response.json({ error: { message: 'backup two temporarily unavailable' } }, { status: 503 });
+    }
     if (magius && path === '/v1/images/tasks') {
       if (body.prompt === '提交结果未知测试') throw new Error('网络中断');
       const id = 'task-' + magiusTasks.size;
@@ -303,6 +319,67 @@ test('生图接口和存储集成验证', { timeout: 30000 }, async (t) => {
     assert.match(failed.error, /超时/);
   });
 
+  await t.test('主上游失败时按顺序顺延到备用供应商', async () => {
+    // 重新配置：主上游 + 2 个备用，主上游命中 503 时顺延。
+    await settings({
+      ...credentials,
+      baseUrl: f.baseUrl,
+      apiKey: 'primary-api-key',
+      fallbacks: [
+        { baseUrl: 'https://backup-one.test/v1', apiKey: 'backup-one-key', generationModel: 'gpt-image-2.6' },
+        { baseUrl: 'https://backup-two.test/v1', apiKey: 'backup-two-key', generationModel: 'gpt-image-2.6' }
+      ]
+    });
+    const masked = (await f.api('/api/settings', { token })).settings;
+    assert.ok(masked.fallbacks.every((item) => item.apiKey !== 'backup-one-key' && item.apiKey !== 'backup-two-key'));
+    assert.deepEqual(masked.fallbacks.map((item) => item.baseUrl), ['https://backup-one.test/v1', 'https://backup-two.test/v1']);
+
+    // 主上游 503 → 顺延到备用 #1，任务成功。
+    const before = f.requests.length;
+    const { job } = await f.submit(token, { prompt: '主上游 500 顺延到备用' });
+    const done = await f.finish(token, job.id);
+    assert.equal(done.status, 'completed', done.error);
+    const chain = f.requests.slice(before).map((item) => item.host);
+    assert.deepEqual(chain, ['image-upstream.test', 'backup-one.test']);
+    assert.equal(f.requests.at(-1).key, 'Bearer backup-one-key');
+
+    // 主上游 503 + 备用 #1 502 → 顺延到备用 #2，任务成功。
+    const before2 = f.requests.length;
+    const { job: second } = await f.submit(token, { prompt: '备用逐级顺延' });
+    const done2 = await f.finish(token, second.id);
+    assert.equal(done2.status, 'completed', done2.error);
+    assert.deepEqual(f.requests.slice(before2).map((item) => item.host), ['image-upstream.test', 'backup-one.test', 'backup-two.test']);
+    assert.equal(f.requests.at(-1).key, 'Bearer backup-two-key');
+
+    // 三个都失败 → 只尝试三次就报错，不无限重试。
+    await settings({ ...credentials, fallbacks: [
+      { baseUrl: 'https://backup-one.test/v1', apiKey: 'backup-one-key', generationModel: 'gpt-image-2.6' },
+      { baseUrl: 'https://backup-two.test/v1', apiKey: 'backup-two-key', generationModel: 'gpt-image-2.6' }
+    ] });
+    const before3 = f.requests.length;
+    const { job: allFail } = await f.submit(token, { prompt: '全部上游失败' });
+    const failed3 = await f.finish(token, allFail.id);
+    assert.equal(failed3.status, 'failed');
+    assert.deepEqual(f.requests.slice(before3).map((item) => item.host), ['image-upstream.test', 'backup-one.test', 'backup-two.test']);
+
+    // 4xx 参数错误不顺延：只打主上游一次就失败。
+    await settings({ ...credentials, fallbacks: [{ baseUrl: 'https://backup-one.test/v1', apiKey: 'backup-one-key', generationModel: 'gpt-image-2.6' }] });
+    const before4xx = f.requests.length;
+    const { job: bad } = await f.submit(token, { prompt: '拒绝当前尺寸' });
+    const failed = await f.finish(token, bad.id);
+    assert.equal(failed.status, 'failed');
+    assert.equal(f.requests.length, before4xx + 1);
+    assert.equal(f.requests.at(-1).host, 'image-upstream.test');
+
+    // 掩码原样回传：备用项 apiKey 仍是掩码，保存后不应被覆盖成掩码字面量。
+    await settings({ ...credentials, fallbacks: [{ baseUrl: 'https://backup-one.test/v1', apiKey: 'backup-one-key', generationModel: 'gpt-image-2.6' }] });
+    const current = (await f.api('/api/settings', { token })).settings;
+    await settings(current);
+    const stored = (await f.api('/api/settings', { token })).settings;
+    assert.equal(stored.fallbacks[0].apiKey, current.fallbacks[0].apiKey);
+    // 清理备用项，避免影响后续断言。
+    await settings({ ...credentials, fallbacks: [] });
+  });
   await t.test('修改密码后旧令牌失效', async () => {
     const changed = await f.api('/api/me/password', { method: 'PUT', token, body: { currentPassword: 'member-test', newPassword: 'member-new-test' } });
     await f.api('/api/me', { token, expected: 401 });

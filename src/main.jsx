@@ -989,6 +989,48 @@ function SettingsDialog({ inline = false, settings, setSettings, availableModels
             <SecretInput label="GPT API Key" value={settings.apiKey} placeholder="sk-..." visible={keyVisible} onToggle={() => setKeyVisible((current) => !current)} onChange={(value) => setSettings({ ...settings, apiKey: value })} />
             <ModelInput label="模型" value={settings.generationModel} placeholder="gpt-image-2.6" models={availableModels} onFetchModels={onFetchModels} onChange={(value) => setSettings({ ...settings, generationModel: value })} />
           </div>
+          <div className="fallback-section">
+            <div className="fallback-head">
+              <span>备用供应商（最多 2 个，按顺序顺延）</span>
+              <button className="ghost small" type="button" onClick={() => {
+                const list = Array.isArray(settings.fallbacks) ? settings.fallbacks : [];
+                if (list.length >= 2) return;
+                setSettings({ ...settings, fallbacks: [...list, { baseUrl: '', apiKey: '', generationModel: '' }] });
+              }}>+ 添加</button>
+            </div>
+            <p className="field-hint">主供应商网络错误、超时或 5xx 时，自动依次尝试这些备用（4xx 参数错误不会顺延）。</p>
+            {Array.isArray(settings.fallbacks) && settings.fallbacks.length ? settings.fallbacks.map((item, index) => (
+              <div className="fallback-item" key={index}>
+                <div className="fallback-item-head">
+                  <span>备用 {index + 1}</span>
+                  <button className="ghost small" type="button" onClick={() => {
+                    setSettings({ ...settings, fallbacks: settings.fallbacks.filter((_, i) => i !== index) });
+                  }}>移除</button>
+                </div>
+                <label className="field full">
+                  <span>Base URL</span>
+                  <input value={item.baseUrl || ''} placeholder="https://备用供应商地址/v1" onChange={(event) => {
+                    const list = settings.fallbacks.map((it, i) => i === index ? { ...it, baseUrl: event.target.value } : it);
+                    setSettings({ ...settings, fallbacks: list });
+                  }} />
+                </label>
+                <label className="field full">
+                  <span>API Key</span>
+                  <input value={item.apiKey || ''} placeholder="sk-..." onChange={(event) => {
+                    const list = settings.fallbacks.map((it, i) => i === index ? { ...it, apiKey: event.target.value } : it);
+                    setSettings({ ...settings, fallbacks: list });
+                  }} />
+                </label>
+                <label className="field full">
+                  <span>模型</span>
+                  <input value={item.generationModel || ''} placeholder="gpt-image-2.6" onChange={(event) => {
+                    const list = settings.fallbacks.map((it, i) => i === index ? { ...it, generationModel: event.target.value } : it);
+                    setSettings({ ...settings, fallbacks: list });
+                  }} />
+                </label>
+              </div>
+            )) : null}
+          </div>
           <div className="settings-actions">
             <button className="ghost" type="button" onClick={handleClose}>关闭</button>
             <button className="primary" type="button" onClick={onSubmit}>保存{mode === 'admin' ? '默认配置' : '配置'}</button>
@@ -1848,10 +1890,18 @@ function validateGenerateForm(form, models, limits = {}) {
 }
 
 function gptSettings(settings = {}) {
+  const fallbacks = Array.isArray(settings.fallbacks)
+    ? settings.fallbacks.slice(0, 2).map((item) => ({
+        baseUrl: item?.baseUrl || '',
+        apiKey: item?.apiKey || '',
+        generationModel: item?.generationModel || ''
+      }))
+    : [];
   return {
     baseUrl: settings.baseUrl || '',
     apiKey: settings.apiKey || '',
-    generationModel: settings.generationModel || ''
+    generationModel: settings.generationModel || '',
+    fallbacks
   };
 }
 
@@ -1947,6 +1997,15 @@ function validateGptSettings(settings, requireComplete) {
   if (settings.baseUrl && !/^https?:\/\//.test(settings.baseUrl)) return 'GPT Base URL 必须以 http:// 或 https:// 开头。';
   if (settings.apiKey && !settings.baseUrl) return '填写 GPT API Key 后，请同时填写 GPT Base URL。';
   if (settings.baseUrl && !settings.apiKey) return '填写 GPT Base URL 后，请同时填写 GPT API Key。';
+  if (Array.isArray(settings.fallbacks)) {
+    for (let i = 0; i < settings.fallbacks.length; i += 1) {
+      const item = settings.fallbacks[i];
+      if (!item) continue;
+      if (item.baseUrl && !/^https?:\/\//.test(item.baseUrl)) return `备用 ${i + 1} 的 Base URL 必须以 http:// 或 https:// 开头。`;
+      if (item.baseUrl && !item.apiKey) return `备用 ${i + 1} 请填写 API Key。`;
+      if (item.apiKey && !item.baseUrl) return `备用 ${i + 1} 请填写 Base URL。`;
+    }
+  }
   return '';
 }
 

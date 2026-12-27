@@ -901,6 +901,8 @@ function settingsForUser(user) {
       effective[key] = own[key] || '';
       const models = grok ? ['grokModel'] : ['generationModel', 'editModel', 'responsesModel', 'chatModel'];
       for (const model of models) effective[model] = own[model] || '';
+      // 用户换了自己的上游：备用供应商也只用自己的，不混用管理员默认配置里的
+      effective.fallbacks = Array.isArray(own.fallbacks) ? own.fallbacks : [];
     } else {
       effective[key] = own[key] || shared[key] || process.env[provider.apiKeyEnv] || '';
     }
@@ -941,11 +943,15 @@ function environmentDefaultSettings() {
 }
 
 function publicSettings(settings) {
-  return {
+  const result = {
     ...settings,
     apiKey: maskSecret(settings.apiKey),
     grokApiKey: maskSecret(settings.grokApiKey)
   };
+  if (Array.isArray(settings.fallbacks)) {
+    result.fallbacks = settings.fallbacks.map((item) => ({ ...item, apiKey: maskSecret(item.apiKey) }));
+  }
+  return result;
 }
 
 function maskSecret(value) {
@@ -964,6 +970,26 @@ function isMaskedSecret(value, current) {
   return text === maskSecret(current);
 }
 
+// 备用供应商：最多 2 个，按顺序在主供应商失败时顺延。
+// 每项只保留 baseUrl / apiKey / 模型字段。
+const MAX_FALLBACKS = 2;
+const FALLBACK_KEYS = ['baseUrl', 'apiKey', 'generationModel', 'editModel', 'responsesModel', 'chatModel'];
+
+function normalizeFallbacks(payload) {
+  if (!Array.isArray(payload)) return undefined;
+  const list = [];
+  for (const raw of payload.slice(0, MAX_FALLBACKS)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = {};
+    for (const key of FALLBACK_KEYS) {
+      if (Object.hasOwn(raw, key)) entry[key] = String(raw[key] || '').trim();
+    }
+    // 至少要有一个 Base URL 才算有效备用项
+    if (entry.baseUrl) list.push(entry);
+  }
+  return list;
+}
+
 function normalizeUserSettings(payload) {
   const current = typeof payload === 'object' && payload ? payload : {};
   const normalized = {};
@@ -974,6 +1000,9 @@ function normalizeUserSettings(payload) {
     }
   }
 
+  const fallbacks = normalizeFallbacks(current.fallbacks);
+  if (fallbacks !== undefined) normalized.fallbacks = fallbacks;
+
   return normalized;
 }
 
@@ -981,6 +1010,15 @@ function mergeDraftSettings(baseSettings, draft) {
   const normalized = normalizeUserSettings(draft);
   if (isMaskedSecret(normalized.apiKey, baseSettings.apiKey)) normalized.apiKey = baseSettings.apiKey;
   if (isMaskedSecret(normalized.grokApiKey, baseSettings.grokApiKey)) normalized.grokApiKey = baseSettings.grokApiKey;
+  // 备用供应商的掩码密钥回填（按下标对应已有项）
+  if (Array.isArray(normalized.fallbacks) && Array.isArray(baseSettings.fallbacks)) {
+    normalized.fallbacks = normalized.fallbacks.map((entry, index) => {
+      const previous = baseSettings.fallbacks[index] || {};
+      const next = { ...entry };
+      if (isMaskedSecret(next.apiKey, previous.apiKey)) next.apiKey = previous.apiKey;
+      return next;
+    });
+  }
   return {
     ...baseSettings,
     ...normalized
@@ -991,6 +1029,14 @@ function validateUserSettings(settings) {
   for (const key of ['baseUrl', 'grokBaseUrl']) {
     if (settings[key] && !/^https?:\/\//.test(settings[key])) {
       return '接口地址必须以 http:// 或 https:// 开头。';
+    }
+  }
+
+  if (Array.isArray(settings.fallbacks)) {
+    for (const item of settings.fallbacks) {
+      if (item.baseUrl && !/^https?:\/\//.test(item.baseUrl)) {
+        return '备用供应商地址必须以 http:// 或 https:// 开头。';
+      }
     }
   }
 
@@ -1249,13 +1295,40 @@ async function runGeneration(job) {
   }
 }
 
+// 判断一次上游失败是否值得顺延到备用供应商：
+// 只有「网络错误 / 超时 / 5xx」才顺延；4xx（参数/鉴权等）不顺延。
+function isFailoverWorthy(error) {
+  if (!error) return false;
+  if (['TimeoutError', 'AbortError'].includes(error.name)) return true;
+  const status = error.upstreamStatus;
+  if (typeof status === 'number') return status >= 500;
+  // 没有 status 的（fetch 网络错误、DNS 失败等）也视为可顺延
+  return !error.userFacing;
+}
+
 async function generateImage(job) {
   const provider = providers.find((item) => item.id === job.providerId);
   const user = store.users.find((item) => item.id === job.userId);
-  if (provider?.provider === 'openai') return generateOpenAiImage(job, provider, settingsForUser(user || {}));
-  if (provider?.provider === 'xai') return generateXaiImage(job, provider, settingsForUser(user || {}));
+  const settings = settingsForUser(user || {});
 
-  throw new Error('当前模型提供商不受支持。');
+  // 主配置 + 最多 2 个备用，按顺序尝试；只对可顺延的错误换下一个。
+  const candidates = [settings, ...(Array.isArray(settings.fallbacks) ? settings.fallbacks : [])];
+  let lastError;
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    try {
+      if (provider?.provider === 'openai') return await generateOpenAiImage(job, provider, candidate);
+      if (provider?.provider === 'xai') return await generateXaiImage(job, provider, candidate);
+      throw new Error('当前模型提供商不受支持。');
+    } catch (error) {
+      lastError = error;
+      const hasNext = index < candidates.length - 1;
+      if (!hasNext || !isFailoverWorthy(error)) throw error;
+      // 顺延到下一个备用供应商
+      console.warn(`[failover] 供应商 #${index} 失败，尝试下一个备用：`, error?.message || error);
+    }
+  }
+  throw lastError;
 }
 
 // 是否走异步任务协议（/v1/images/tasks → 轮询）：由 config/models.json 的
@@ -1487,7 +1560,11 @@ function imageResponseFormat(settings, provider) {
 async function readImageResponse(response, provider) {
   const body = await response.text();
   const data = parseJsonBody(body);
-  if (!response.ok) throw new Error(formatProviderError(provider.name, response, data, body));
+  if (!response.ok) {
+    const error = new Error(formatProviderError(provider.name, response, data, body));
+    error.upstreamStatus = response.status;
+    throw error;
+  }
   return extractImageUrl(data);
 }
 

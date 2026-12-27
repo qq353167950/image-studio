@@ -683,6 +683,49 @@ button,
   font-weight: 600;
 }
 
+/* 模型配置：备用供应商（故障顺延） */
+.fallback-section {
+  display: grid;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.fallback-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.fallback-item {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid rgba(226, 232, 240, 0.86);
+  border-radius: 16px;
+  background: rgba(248, 250, 252, 0.72);
+}
+
+.fallback-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.ghost.small {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 10px;
+  font-size: 11px;
+}
+
 .settings-actions {
   position: sticky;
   bottom: -28px;
