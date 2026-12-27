@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Duplex, Readable } from 'node:stream';
 import { test } from 'node:test';
-import { generateMagiusImage, isMagiusBaseUrl } from './magius.js';
+import { generateMagiusImage, tasksEndpoint } from './magius.js';
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC';
 const referencePng = 'iVBORw0KGgoAAAANSUhEUgAAAAkAAAAQCAIAAABLKsIUAAAAD0lEQVR4nGNgGAUMQxgAAAHAAAEae3ByAAAAAElFTkSuQmCC';
@@ -73,8 +73,19 @@ async function createFixture(t, legacy, magius = false) {
   const requests = [];
   const pending = [];
   let timedOut = false;
+  // 异步任务协议由 config 的 asyncTasks 开关启用（不再按域名）：
+  // magius 测试时生成一份临时 models.json，把 gpt 的 asyncTasks 置为 true。
+  let modelConfigPath = '';
+  if (magius) {
+    modelConfigPath = join(dataDir, 'models.async.json');
+    const baseConfig = JSON.parse(await readFile(new URL('../config/models.json', import.meta.url), 'utf8'));
+    for (const model of baseConfig.models) {
+      if (model.id === 'gpt') model.asyncTasks = true;
+    }
+    await writeFile(modelConfigPath, JSON.stringify(baseConfig));
+  }
   // DISABLE_SSRF_GUARD：测试用假域名（*.test）无法解析，需显式放行内网校验。
-  const env = { DATA_DIR: dataDir, SKIP_TUNNEL: '1', SKIP_AUTO_BUILD: '1', DISABLE_SSRF_GUARD: '1', DEFAULT_ADMIN_PASSWORD: password, MAX_RUNNING_JOBS: '2', MAX_QUEUED_JOBS: '5', UPSTREAM_TIMEOUT_MS: magius ? '7500' : '700' };
+  const env = { DATA_DIR: dataDir, SKIP_TUNNEL: '1', SKIP_AUTO_BUILD: '1', DISABLE_SSRF_GUARD: '1', DEFAULT_ADMIN_PASSWORD: password, MAX_RUNNING_JOBS: '2', MAX_QUEUED_JOBS: '5', UPSTREAM_TIMEOUT_MS: magius ? '7500' : '700', ...(modelConfigPath ? { MODEL_CONFIG_PATH: modelConfigPath } : {}) };
   const keys = Object.keys(process.env).filter((key) => /^(?:DEFAULT_|GPT_IMAGE_API_KEY$|XAI_API_KEY$|APP_TOKEN_SECRET$)/i.test(key));
   const previous = new Map([...keys, ...Object.keys(env)].map((key) => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];
@@ -398,18 +409,22 @@ test('Magius 自动选择异步文生图并上传本地参考图', { timeout: 20
 });
 
 
-test('Magius 仅识别规范地址，轮询超时不重提任务', async (t) => {
-  assert.equal(isMagiusBaseUrl('https://img.magius-wing.me'), true);
-  assert.equal(isMagiusBaseUrl('https://IMG.MAGIUS-WING.ME/v1/'), true);
-  for (const url of ['https://img.magius-wing.me.example/v1', 'http://img.magius-wing.me/v1', 'https://img.magius-wing.me/v1?key=test', 'https://user@img.magius-wing.me/v1']) {
-    assert.equal(isMagiusBaseUrl(url), false);
-  }
+test('异步任务协议按 Base URL 推导地址，轮询超时不重提任务', async (t) => {
+  // 不再按域名判定：任意 Base URL 都能推导出 tasks 端点
+  assert.equal(tasksEndpoint('https://img.magius-wing.me'), 'https://img.magius-wing.me/v1/images/tasks');
+  assert.equal(tasksEndpoint('https://IMG.MAGIUS-WING.ME/v1/'), 'https://IMG.MAGIUS-WING.ME/v1/images/tasks');
+  assert.equal(tasksEndpoint('https://third-party.example/v1'), 'https://third-party.example/v1/images/tasks');
+  assert.equal(tasksEndpoint('https://third-party.example/'), 'https://third-party.example/v1/images/tasks');
+  assert.equal(tasksEndpoint('not-a-url'), '');
   const urls = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     urls.push(url);
     assert.equal(options.redirect, 'error');
     return Response.json(options.method === 'POST' ? { id: 'fixture' } : { status: 'running' });
   });
-  await assert.rejects(generateMagiusImage({ prompt: basePrompt }, 'fixture-key', 50), /等待超时，任务可能仍在运行/);
+  await assert.rejects(
+    generateMagiusImage({ prompt: basePrompt }, 'fixture-key', 50, 'https://img.magius-wing.me/v1'),
+    /等待超时，任务可能仍在运行/
+  );
   assert.deepEqual(urls, ['https://img.magius-wing.me/v1/images/tasks', 'https://img.magius-wing.me/v1/images/tasks/fixture']);
 });

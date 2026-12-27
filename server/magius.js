@@ -1,26 +1,25 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
-const origin = 'https://img.magius-wing.me';
-const tasksUrl = origin + '/v1/images/tasks';
+// 异步任务协议（/v1/images/tasks → 轮询 → 取 url）不再绑定某个域名：
+// 任何配置为 asyncTasks 的上游都按它的 Base URL 走同一套字段约定。
 export const magiusReferenceLimit = 4;
 
-export function isMagiusBaseUrl(value) {
-  try {
-    const url = new URL(value);
-    return url.origin === origin && !url.username && !url.password && !url.search && !url.hash
-      && ['', '/v1'].includes(url.pathname.replace(/\/+$/, ''));
-  } catch {
-    return false;
-  }
+// 从 Base URL 推导任务接口地址。兼容 `https://host`、`https://host/v1`、`https://host/v1/`。
+export function tasksEndpoint(baseUrl) {
+  const origin = String(baseUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/i, '');
+  if (!/^https?:\/\//i.test(origin)) return '';
+  return origin + '/v1/images/tasks';
 }
 
-export async function generateMagiusImage(payload, apiKey, timeoutMs) {
+export async function generateMagiusImage(payload, apiKey, timeoutMs, baseUrl) {
+  const endpoint = tasksEndpoint(baseUrl);
+  if (!endpoint) throw new Error('异步任务上游地址无效，请检查 Base URL。');
   const headers = { Authorization: 'Bearer ' + apiKey };
   const requestOptions = { headers, redirect: 'error' };
   let response;
   let task;
   try {
-    response = await fetch(tasksUrl, {
+    response = await fetch(endpoint, {
       ...requestOptions,
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
@@ -29,13 +28,13 @@ export async function generateMagiusImage(payload, apiKey, timeoutMs) {
     });
     task = await readTask(response);
   } catch {
-    throw new Error('Magius 提交结果未知，未自动重提。请先在上游查看任务记录。');
+    throw new Error('异步任务提交结果未知，未自动重提。请先在上游查看任务记录。');
   }
   if (!response.ok) throw taskError(response, task);
   if (typeof task?.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(task.id)) {
-    throw new Error('Magius 未返回有效的任务编号，未自动重提。请先在上游查看任务记录。');
+    throw new Error('上游未返回有效的任务编号，未自动重提。请先在上游查看任务记录。');
   }
-  return pollTask(tasksUrl + '/' + task.id, requestOptions, Math.min(timeoutMs, 310000));
+  return pollTask(endpoint + '/' + task.id, requestOptions, Math.min(timeoutMs, 310000));
 }
 
 async function pollTask(url, requestOptions, timeoutMs) {

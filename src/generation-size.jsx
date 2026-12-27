@@ -39,7 +39,7 @@ export function validateGenerationSize(form, provider) {
 
 export function GenerationSizePicker({ form, selected, onChange }) {
   const reference = form.inputImages[0];
-  const requestSize = selected && !(selected.magius && form.ratio === 'original') && !validateGenerationSize(form, selected)
+  const requestSize = selected && !(selected.asyncTasks && form.ratio === 'original') && !validateGenerationSize(form, selected)
     ? resolveImageSize(form, selected, form.generationType, reference).size.replace('x', ' × ')
     : '';
 
@@ -64,9 +64,9 @@ export function GenerationSizePicker({ form, selected, onChange }) {
         </label>
       </div>
       {requestSize ? <p className="reference-info" aria-live="polite">请求尺寸 {requestSize} 像素</p> : null}
-      {selected?.magius ? <p className="reference-info">Magius 会按上游原生画幅出图，实际像素可能与所选分辨率不同。</p> : null}
+      {selected?.asyncTasks ? <p className="reference-info">该上游按原生画幅出图，实际像素可能与所选分辨率不同。</p> : null}
       {form.ratio === 'original' ? <p className="reference-info" role="status">{reference
-        ? (selected?.magius ? '由 Magius 按参考图决定输出比例和尺寸。' : '输出将跟随第一张参考图的比例。')
+        ? (selected?.asyncTasks ? '由上游按参考图决定输出比例和尺寸。' : '输出将跟随第一张参考图的比例。')
         : '请上传参考图。'}</p> : null}
     </>
   );

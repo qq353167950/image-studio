@@ -15,7 +15,8 @@
       "supportsImageToImage": true,
       "supportsResponses": true,
       "supportsChatCompletions": true,
-      "responseFormat": "b64_json"
+      "responseFormat": "b64_json",
+      "asyncTasks": false
     },
     {
       "id": "grok",

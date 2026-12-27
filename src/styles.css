@@ -915,6 +915,16 @@ button,
   padding-bottom: 2px;
 }
 
+/* 用户管理里的「修改密码」页 */
+.users-password-form {
+  display: grid;
+  gap: 14px;
+}
+
+.users-password-form .settings-actions {
+  gap: 10px;
+}
+
 .users-row {
   display: grid;
   grid-template-columns: minmax(80px, 1fr) minmax(140px, 1.1fr) 66px 92px 62px;

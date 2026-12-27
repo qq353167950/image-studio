@@ -9,7 +9,7 @@ import { startTunnel } from './tunnel.js';
 import { resolveImageSize, xaiImageSizeParams } from './image-size.js';
 import { hashPassword, verifyPassword } from './password.js';
 import { encryptPassword, decryptPassword } from './password-crypto.js';
-import { generateMagiusImage, isMagiusBaseUrl, magiusReferenceLimit } from './magius.js';
+import { generateMagiusImage, magiusReferenceLimit, tasksEndpoint } from './magius.js';
 import { assertPublicEndpoint, downloadRemoteImage } from './remote-image.js';
 import { decodeDataImage, detectImageType, readImage, removeUnusedImages, saveImage } from './image-storage.js';
 
@@ -28,7 +28,8 @@ const distDir = join(__dirname, '..', 'dist');
 const dataDir = process.env.DATA_DIR || join(__dirname, '..', 'data');
 const storePath = join(dataDir, 'store.json');
 const imageDir = join(dataDir, 'images');
-const modelConfigPath = join(__dirname, '..', 'config', 'models.json');
+// 模型配置路径可用 MODEL_CONFIG_PATH 覆盖（测试用不同配置启用 asyncTasks 等）。
+const modelConfigPath = process.env.MODEL_CONFIG_PATH || join(__dirname, '..', 'config', 'models.json');
 const tokenSecret = loadTokenSecret();
 // 密码可逆存储（管理员可在用户管理里查看），密钥独立存放，不进仓库。
 const passwordKey = loadPasswordKey();
@@ -576,7 +577,7 @@ function createJobBatch(user, payload) {
   const settings = settingsForUser(user);
   const magius = usesMagius(provider, settings);
   if (magius && generationType === 'text-to-image' && ['responses', 'chat'].includes(method)) {
-    return { error: 'Magius 文生图请选择自动或 Images 调用方式。' };
+    return { error: '当前上游为异步任务协议，文生图请选择自动或 Images 调用方式。' };
   }
   const referenceLimit = magius ? magiusReferenceLimit : maxReferenceImageCount;
   if (Array.isArray(payload.inputImages) && payload.inputImages.length > referenceLimit) {
@@ -745,6 +746,7 @@ function publicProvider(provider, magius) {
     supportsResponses: !magius && Boolean(provider.supportsResponses),
     supportsChatCompletions: !magius && Boolean(provider.supportsChatCompletions),
     magius,
+    asyncTasks: magius,
     maxReferenceImages: magius ? magiusReferenceLimit : maxReferenceImageCount,
     defaultBaseUrl: provider.defaultBaseUrl,
     defaultGenerationModel: provider.defaultGenerationModel,
@@ -1224,8 +1226,14 @@ async function generateImage(job) {
   throw new Error('当前模型提供商不受支持。');
 }
 
+// 是否走异步任务协议（/v1/images/tasks → 轮询）：由 config/models.json 的
+// asyncTasks 开关决定，不再按域名判断，任何上游都能配置为异步协议。
+function usesAsyncTasks(provider) {
+  return provider.provider === 'openai' && Boolean(provider.asyncTasks);
+}
+
 function usesMagius(provider, settings) {
-  return provider.provider === 'openai' && isMagiusBaseUrl(resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL));
+  return usesAsyncTasks(provider);
 }
 
 async function generateOpenAiImage(job, provider, settings) {
@@ -1238,10 +1246,11 @@ async function generateOpenAiImage(job, provider, settings) {
   }
 
   if (usesMagius(provider, settings)) {
-    if (['responses', 'chat'].includes(job.method)) throw new Error('Magius 文生图请选择自动或 Images 调用方式。');
+    if (['responses', 'chat'].includes(job.method)) throw new Error('当前上游为异步任务协议，文生图请使用自动或 Images 调用方式。');
     const model = resolvedValue(settings.generationModel, provider.defaultGenerationModel, process.env.DEFAULT_GPT_IMAGE_MODEL);
     assertModel(model, 'Images 模型');
-    return generateMagiusImage({ model, prompt: job.prompt, size: sizeForJob(job) }, apiKey, magiusTimeoutMs);
+    const baseUrl = resolvedValue(settings.baseUrl, provider.defaultBaseUrl, process.env.DEFAULT_GPT_BASE_URL);
+    return generateMagiusImage({ model, prompt: job.prompt, size: sizeForJob(job) }, apiKey, magiusTimeoutMs, baseUrl);
   }
 
   const method = resolveOpenAiTextMethod(job, provider, settings);
@@ -1285,7 +1294,7 @@ async function generateOpenAiImage(job, provider, settings) {
 async function generateOpenAiImageEdit(job, provider, settings, apiKey) {
   const inputImages = normalizeInputImages(job.inputImages, job.inputImage, true);
   const magius = usesMagius(provider, settings);
-  if (magius && inputImages.length > magiusReferenceLimit) throw new Error('Magius 最多上传 4 张参考图。');
+  if (magius && inputImages.length > magiusReferenceLimit) throw new Error(`异步任务协议最多上传 ${magiusReferenceLimit} 张参考图。`);
   const formData = new FormData();
   const model = resolvedValue(settings.editModel, settings.generationModel || provider.defaultEditModel || provider.defaultGenerationModel, process.env.DEFAULT_GPT_EDIT_MODEL);
 
@@ -1435,9 +1444,12 @@ async function generateXaiImage(job, provider, settings) {
   return readImageResponse(response, provider);
 }
 
+// response_format 由 config/models.json 的 responseFormat 决定：
+// 留空 = 不发送该参数（让上游用自己的默认），非空 = 按该值发送。
+// 不再对 api.openai.com 做主机名特判，方便对接任意第三方供应商。
 function imageResponseFormat(settings, provider) {
-  const baseUrl = resolvedValue(settings.baseUrl, provider.defaultBaseUrl);
-  return new URL(baseUrl).hostname === 'api.openai.com' ? {} : { response_format: provider.responseFormat || 'b64_json' };
+  const format = String(provider.responseFormat || '').trim();
+  return format ? { response_format: format } : {};
 }
 
 async function readImageResponse(response, provider) {

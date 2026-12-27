@@ -37,7 +37,9 @@ GPT 可分别选择 1K、2K、4K，以及下列画幅。生成数量用左右增
 
 ## 模型配置
 
-登录后点「模型配置」，填写 **GPT Base URL**、**GPT API Key** 和 **模型** 三项即可。地址可以填到 `/v1`，后端按接口自动拼接路径。点击「获取模型列表」可通过当前 URL 和密钥读取 `/v1/models`，在模型输入框里直接选择。
+登录后点「模型配置」，填写 **GPT Base URL**、**GPT API Key** 和 **模型** 三项即可。地址可以填到 `/v1`，后端按接口自动拼接路径（`/v1/images/generations` 等）。点击「获取模型列表」可通过当前 URL 和密钥读取 `/v1/models`，在模型输入框里直接选择。
+
+**任意 OpenAI 兼容的第三方供应商都可以**——只要填它的 Base URL、API Key 和模型名即可，不需要是官方或某个特定服务。
 
 个人配置优先，其次是管理员保存的默认配置、环境变量和 `config/models.json` 中的默认值。个人换用其他 Base URL 时，需要填写该上游自己的密钥。
 
@@ -54,14 +56,20 @@ GPT 可分别选择 1K、2K、4K，以及下列画幅。生成数量用左右增
 
 GPT Images 和 Edits 默认使用兼容模型名 `gpt-image-2.6`。请配置支持该模型名和目标尺寸的上游；直连 OpenAI 时请改用该账号可用的图片模型名，并核对服务支持的尺寸。Responses / Chat 需要上游支持对应工具调用，并在配置里额外填写对应的文本模型名（留空则不会被自动选中）。模型缺失时会提示配置，上游拒绝尺寸时会显示错误。生产使用前请在自己的上游验证模型及尺寸。
 
-### Magius GPT-Image-2.6
+### 与具体供应商相关的可调项（`config/models.json`）
 
-在 GPT 配置中填写 [Magius 文档](https://img.magius-wing.me/api-docs.md) 所列的 Base URL 和密钥。Base URL 可填写 `https://img.magius-wing.me/v1`，Images 和 Edits 模型填 `gpt-image-2.6`。
+- `responseFormat`：决定是否发送 `response_format`。有值就按该值发送（如 `b64_json`、`url`），**留空则不发**这个参数（让上游用它的默认值）。不再对 `api.openai.com` 做主机名特判。
+- `asyncTasks`：设为 `true` 时该上游走**异步任务协议**（`POST {Base}/v1/images/tasks` → 轮询 `GET {Base}/v1/images/tasks/{id}` → 取 `url`），不再限定域名，只要是仿这套字段约定的上游都能用。字段约定：提交返回 `{ id }`，轮询返回 `{ status }`（`queued`/`pending`/`running`/`processing` → `succeeded` 带 `url` / `failed` 带 `error`）。
+- `extraPayload`：额外附加到请求体的字段（若上游需要额外参数）。
+
+### 异步任务协议示例（如 Magius）
+
+[Magius 文档](https://img.magius-wing.me/api-docs.md) 就是一个适合 `asyncTasks` 的上游：在 `config/models.json` 里把 `asyncTasks` 设为 `true`，Base URL 填 `https://img.magius-wing.me/v1`，模型填 `gpt-image-2.6`。
 
 - 文生图由后端自动选择调用方式（无需手动选择）。每张图片提交一次 `POST /v1/images/tasks`，约每 3 秒查询一次任务状态。任务成功后下载图片并保存到历史记录。提交结果不明或轮询超时时，先确认上游任务状态，再决定是否重新提交。
 - 图生图向 `POST /v1/images/edits` 上传本地参考图，最多 4 张，文件使用 multipart 的 `image` 字段。选择「自定义（跟随原图比例）」时发送 `size=auto`。该同步接口最多等待 88 秒。
-- 预设画幅按 1K、2K、4K 档位请求不同的像素尺寸。Magius 文档说明自定义尺寸可能映射到上游原生画幅，实际像素可能低于所选档位。跟随原图时，由上游决定输出比例和分辨率。
-- Magius 单账号最多同时处理 4 个任务，包含网页和 API 任务。项目默认并发为 2。提高项目并发前应考虑上游账号的其他用量。
+- 预设画幅按 1K、2K、4K 档位请求不同的像素尺寸。异步上游可能把自定义尺寸映射到它的原生画幅，实际像素可能低于所选档位。跟随原图时，由上游决定输出比例和分辨率。
+- 异步上游一般有并发上限（如 Magius 单账号最多 4 个任务，含网页与 API 任务）。项目默认并发为 2，提高并发前请考虑上游账号的其他用量。
 
 管理员可在界面配置 GPT 默认模型，也可设置下列环境变量。旧 Grok 配置和历史保留，工作台和配置页隐藏了 Grok 入口。
 
