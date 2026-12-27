@@ -994,7 +994,7 @@ function ModelInput({ label, value, placeholder, models, onFetchModels, onChange
   const inputId = `model-input-${label.replaceAll(' ', '-')}`;
 
   return (
-    <div className="field">
+    <div className="field full">
       <div className="model-label">
         <label htmlFor={inputId}>{label}</label>
         <button className="model-fetch" type="button" title="基于当前 URL 和 Key 获取模型列表" aria-label="获取模型列表" onClick={onFetchModels}>↻</button>
