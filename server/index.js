@@ -217,6 +217,24 @@ app.get('/api/admin/users', requireAuth, requireAdmin, (_req, res) => {
   res.json({ users });
 });
 
+app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
+  const userIndex = store.users.findIndex((item) => item.id === req.params.id);
+  const user = store.users[userIndex];
+
+  if (!user) return res.status(404).json({ error: '账号不存在。' });
+  if (user.username === 'admin') return res.status(403).json({ error: '管理员账号不能删除。' });
+
+  // 连同该用户的历史任务与图片一起清理：
+  // 先按 userId 找出任务，再交给 removeUnusedImages 按引用去重删除。
+  const removedJobs = store.jobs.filter((job) => job.userId === user.id);
+  store.jobs = store.jobs.filter((job) => job.userId !== user.id);
+  store.users.splice(userIndex, 1);
+  saveStore();
+  removeUnusedImages(imageDir, removedJobs, store.jobs);
+
+  res.json({ deleted: true });
+});
+
 app.get('/api/settings', requireAuth, (req, res) => {
   res.json({ settings: publicSettings(userOwnSettings(req.user)) });
 });

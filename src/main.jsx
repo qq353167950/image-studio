@@ -338,6 +338,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
         body: settings
       });
       setSettings(gptSettings(data.settings));
+      settingsCacheRef.current[settingsMode] = gptSettings(data.settings);
       setToast(settingsMode === 'admin' ? '默认模型配置已保存' : '模型配置已保存');
       setSettingsOpen(false);
       await loadProviders().catch(() => setToast('配置已保存，暂时无法刷新模型能力，请刷新页面。'));
@@ -371,33 +372,45 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
     }
   }
 
-  async function loadSettingsFor(mode) {
+  // 每个 mode 缓存最近一次成功拉到的配置，用于弹窗秒开时先填旧值。
+  const settingsCacheRef = useRef({ user: null, admin: null });
+  const [settingsSyncing, setSettingsSyncing] = useState(false);
+
+  // 后台静默刷新：不弹 toast、不阻塞弹窗显示。
+  async function refreshSettingsFor(mode) {
     const requestId = ++settingsRequestRef.current;
-    setToast('正在读取模型配置…');
+    setSettingsSyncing(true);
     try {
       const data = await api(mode === 'admin' ? '/api/admin/settings' : '/api/settings', { token });
       if (settingsRequestRef.current !== requestId) return;
-      setSettingsMode(mode);
-      setSettings(gptSettings(data.settings));
+      const next = gptSettings(data.settings);
+      settingsCacheRef.current[mode] = next;
+      setSettings(next);
       setAvailableModels([]);
-      setToast('');
     } catch (error) {
       if (settingsRequestRef.current === requestId) setToast(error.message);
+    } finally {
+      if (settingsRequestRef.current === requestId) setSettingsSyncing(false);
     }
   }
 
-  async function openSettings(mode) {
+  function openSettings(mode) {
     settingsRequestRef.current += 1;
-    setSettingsOpen(false);
     setPasswordOpen(false);
     setUsersOpen(false);
-    await loadSettingsFor(mode);
+    // 用缓存先渲染，弹窗立即可用；数据随后刷新。
+    setSettingsMode(mode);
+    setSettings(gptSettings(settingsCacheRef.current[mode] || {}));
+    setAvailableModels([]);
     setSettingsOpen(true);
+    refreshSettingsFor(mode);
   }
 
   function switchSettingsMode(mode) {
     if (mode === settingsMode) return;
-    loadSettingsFor(mode);
+    setSettingsMode(mode);
+    setSettings(gptSettings(settingsCacheRef.current[mode] || {}));
+    refreshSettingsFor(mode);
   }
 
   async function openUsersPanel() {
@@ -410,6 +423,19 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
       setAdminUsers(data.users || []);
     } catch (error) {
       setToast(error.message);
+    }
+  }
+
+  async function handleDeleteUser(userId) {
+    try {
+      await api(`/api/admin/users/${userId}`, { method: 'DELETE', token });
+      setAdminUsers((current) => current.filter((item) => item.id !== userId));
+      setToast('账号已删除');
+    } catch (error) {
+      setToast(error.message);
+      // 失败时重新拉一次，保证列表与服务端一致。
+      const data = await api('/api/admin/users', { token }).catch(() => null);
+      if (data) setAdminUsers(data.users || []);
     }
   }
 
@@ -585,6 +611,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
           setSettings={setSettings}
           availableModels={availableModels}
           mode={settingsMode}
+          syncing={settingsSyncing}
           isAdmin={user.role === 'admin'}
           onModeChange={switchSettingsMode}
           onFetchModels={handleFetchModels}
@@ -607,6 +634,7 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
           users={adminUsers}
           onClose={() => setUsersOpen(false)}
           onOpenPassword={openPasswordSettings}
+          onDelete={handleDeleteUser}
         />
       ), document.body) : null}
 
@@ -862,7 +890,7 @@ function ReferenceGrid({ images, token = '', onOpen, onRemove, readonly = false 
   );
 }
 
-function SettingsDialog({ inline = false, settings, setSettings, availableModels, mode, isAdmin, onModeChange, onFetchModels, onSubmit, onClose }) {
+function SettingsDialog({ inline = false, settings, setSettings, availableModels, mode, syncing = false, isAdmin, onModeChange, onFetchModels, onSubmit, onClose }) {
   const [keyVisible, setKeyVisible] = useState(false);
   const dialogRef = useDialog(!inline, onClose);
 
@@ -877,7 +905,7 @@ function SettingsDialog({ inline = false, settings, setSettings, availableModels
         <form className="settings-card" onSubmit={(event) => event.preventDefault()}>
           <div className="section-head">
             <h2>模型配置</h2>
-            <span>GPT</span>
+            <span className={syncing ? 'settings-syncing' : ''}>{syncing ? '同步中…' : 'GPT'}</span>
           </div>
           {isAdmin ? (
             <div className="segmented settings-tabs">
@@ -1192,10 +1220,12 @@ function ConfirmDialog({ group, user, onCancel, onConfirm }) {
   );
 }
 
-function UsersPanel({ users, onClose, onOpenPassword }) {
+function UsersPanel({ users, onClose, onOpenPassword, onDelete }) {
   const dialogRef = useDialog(true, onClose);
   // 逐行记录哪些账号的密码正被显示（默认全部掩码）。
   const [visibleIds, setVisibleIds] = useState(() => new Set());
+  const [pendingDelete, setPendingDelete] = useState(null);
+  const [deleting, setDeleting] = useState(false);
 
   function toggleVisible(id) {
     setVisibleIds((current) => {
@@ -1204,6 +1234,17 @@ function UsersPanel({ users, onClose, onOpenPassword }) {
       else next.add(id);
       return next;
     });
+  }
+
+  async function confirmDelete() {
+    if (!pendingDelete || deleting) return;
+    setDeleting(true);
+    try {
+      await onDelete?.(pendingDelete.id);
+      setPendingDelete(null);
+    } finally {
+      setDeleting(false);
+    }
   }
 
   return (
@@ -1220,10 +1261,12 @@ function UsersPanel({ users, onClose, onOpenPassword }) {
               <span>密码</span>
               <span>角色</span>
               <span>注册时间</span>
+              <span>操作</span>
             </div>
             {users.map((item) => {
               const revealed = visibleIds.has(item.id);
               const shown = item.password ? (revealed ? item.password : '****') : '—';
+              const isAdmin = item.username === 'admin';
               return (
                 <div className="users-row" key={item.id}>
                   <span className="users-name">{item.username}</span>
@@ -1242,6 +1285,12 @@ function UsersPanel({ users, onClose, onOpenPassword }) {
                   </span>
                   <span>{item.role === 'admin' ? '管理员' : '用户'}</span>
                   <span className="users-date">{item.createdAt ? item.createdAt.slice(0, 10) : '—'}</span>
+                  <span className="users-actions">
+                    {/* 管理员账号不提供删除入口 */}
+                    {isAdmin ? null : (
+                      <button className="users-delete" type="button" onClick={() => setPendingDelete(item)}>删除</button>
+                    )}
+                  </span>
                 </div>
               );
             })}
@@ -1253,6 +1302,24 @@ function UsersPanel({ users, onClose, onOpenPassword }) {
           </div>
         </div>
       </div>
+      {pendingDelete ? (
+        <div className="modal-backdrop confirm-backdrop" onClick={() => !deleting && setPendingDelete(null)}>
+          <div className="confirm-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="section-head">
+              <h2>确认删除</h2>
+              <span>永久删除</span>
+            </div>
+            <p className="confirm-prompt">确定删除账号「{pendingDelete.username}」吗？</p>
+            <p className="muted compact">该账号的历史记录与图片会一并删除，此操作无法撤销。</p>
+            <div className="settings-actions confirm-actions">
+              <button className="ghost" type="button" disabled={deleting} onClick={() => setPendingDelete(null)}>取消</button>
+              <button className="primary danger-confirm" type="button" disabled={deleting} onClick={confirmDelete}>
+                {deleting ? '删除中…' : '确认删除'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

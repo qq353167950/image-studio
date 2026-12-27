@@ -446,6 +446,11 @@ button,
 }
 
 /* 模型配置弹窗：我的配置 / 默认配置 切换 */
+/* 配置弹窗右上角：同步中的轻提示 */
+.section-head .settings-syncing {
+  color: #64748b;
+  font-weight: 600;
+}
 .settings-tabs {
   margin-bottom: 2px;
 }
@@ -904,7 +909,7 @@ button,
 
 .users-row {
   display: grid;
-  grid-template-columns: minmax(86px, 1fr) minmax(140px, 1.2fr) 70px 96px;
+  grid-template-columns: minmax(80px, 1fr) minmax(140px, 1.1fr) 66px 92px 62px;
   gap: 10px;
   align-items: center;
   padding: 12px 14px;
@@ -967,6 +972,28 @@ button,
 .users-password-toggle:disabled {
   cursor: not-allowed;
   color: #cbd5e1;
+}
+
+.users-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.users-delete {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  color: #b91c1c;
+  background: rgba(254, 242, 242, 0.9);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.users-delete:hover {
+  color: #7f1d1d;
+  background: rgba(254, 226, 226, 1);
 }
 
 @keyframes modal-pop {
