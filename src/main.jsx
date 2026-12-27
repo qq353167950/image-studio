@@ -197,6 +197,8 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
   const [runtimeConfigFieldErrors, setRuntimeConfigFieldErrors] = useState({});
   const [runtimeConfigSaving, setRuntimeConfigSaving] = useState(false);
   const [availableModels, setAvailableModels] = useState([]);
+  // 每个备用供应商各自拉到的模型列表（按 index 索引）。
+  const [fallbackModels, setFallbackModels] = useState({});
   const [downloadingIds, setDownloadingIds] = useState([]);
   const touchActivationAtRef = useRef(0);
   const [form, setForm] = useState({
@@ -387,6 +389,28 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
       });
       setAvailableModels(data.models || []);
       setToast(data.models?.length ? '模型列表已获取，当前类型的模型输入框均可选择' : '接口未返回模型列表');
+    } catch (error) {
+      setToast(error.message);
+    }
+  }
+
+  // 获取某个备用供应商的模型列表：把该备用项（含掩码 Key，服务端会按 index 回填真实 Key）一起发给后端。
+  async function handleFetchFallbackModels(index) {
+    const list = Array.isArray(settings.fallbacks) ? settings.fallbacks : [];
+    const item = list[index];
+    if (!item) return;
+    if (!item.baseUrl) { setToast('请先填写备用供应商 Base URL。'); return; }
+    if (!/^https?:\/\//.test(item.baseUrl)) { setToast('备用供应商 Base URL 必须以 http:// 或 https:// 开头。'); return; }
+    if (!item.apiKey) { setToast('请先填写备用供应商 API Key。'); return; }
+    setToast('正在基于当前 URL 和 Key 获取模型列表...');
+    try {
+      const data = await api('/api/settings/models', {
+        method: 'POST',
+        token,
+        body: { providerId: 'gpt', settings, mode: settingsMode, fallbackIndex: index }
+      });
+      setFallbackModels((current) => ({ ...current, [index]: data.models || [] }));
+      setToast(data.models?.length ? `备用 ${index + 1} 模型列表已获取，模型输入框均可选择` : '接口未返回模型列表');
     } catch (error) {
       setToast(error.message);
     }
@@ -665,11 +689,13 @@ function Workspace({ user, token, onLogout, onTokenChange }) {
           settings={settings}
           setSettings={setSettings}
           availableModels={availableModels}
+          fallbackModels={fallbackModels}
           mode={settingsMode}
           syncing={settingsSyncing}
           isAdmin={user.role === 'admin'}
           onModeChange={switchSettingsMode}
           onFetchModels={handleFetchModels}
+          onFetchFallbackModels={handleFetchFallbackModels}
           onSubmit={handleSaveSettings}
           onClose={() => setSettingsOpen(false)}
         />
@@ -960,8 +986,10 @@ function ReferenceGrid({ images, token = '', onOpen, onRemove, readonly = false 
   );
 }
 
-function SettingsDialog({ inline = false, settings, setSettings, availableModels, mode, syncing = false, isAdmin, onModeChange, onFetchModels, onSubmit, onClose }) {
+function SettingsDialog({ inline = false, settings, setSettings, availableModels, fallbackModels, mode, syncing = false, isAdmin, onModeChange, onFetchModels, onFetchFallbackModels, onSubmit, onClose }) {
   const [keyVisible, setKeyVisible] = useState(false);
+  // 备用项各自的密钥可见状态（按 index 索引）。
+  const [fallbackKeyVisible, setFallbackKeyVisible] = useState({});
   const dialogRef = useDialog(!inline, onClose);
 
   function handleClose(event) {
@@ -1019,20 +1047,28 @@ function SettingsDialog({ inline = false, settings, setSettings, availableModels
                     setSettings({ ...settings, fallbacks: list });
                   }} />
                 </label>
-                <label className="field full">
-                  <span>API Key</span>
-                  <input value={item.apiKey || ''} placeholder="sk-..." onChange={(event) => {
-                    const list = settings.fallbacks.map((it, i) => i === index ? { ...it, apiKey: event.target.value } : it);
+                <SecretInput
+                  label="API Key"
+                  value={item.apiKey || ''}
+                  placeholder="sk-..."
+                  visible={Boolean(fallbackKeyVisible[index])}
+                  onToggle={() => setFallbackKeyVisible((current) => ({ ...current, [index]: !current[index] }))}
+                  onChange={(value) => {
+                    const list = settings.fallbacks.map((it, i) => i === index ? { ...it, apiKey: value } : it);
                     setSettings({ ...settings, fallbacks: list });
-                  }} />
-                </label>
-                <label className="field full">
-                  <span>模型</span>
-                  <input value={item.generationModel || ''} placeholder="gpt-image-2.6" onChange={(event) => {
-                    const list = settings.fallbacks.map((it, i) => i === index ? { ...it, generationModel: event.target.value } : it);
+                  }}
+                />
+                <ModelInput
+                  label={`备用 ${index + 1} 模型`}
+                  value={item.generationModel || ''}
+                  placeholder="gpt-image-2.6"
+                  models={(fallbackModels && fallbackModels[index]) || []}
+                  onFetchModels={() => onFetchFallbackModels?.(index)}
+                  onChange={(value) => {
+                    const list = settings.fallbacks.map((it, i) => i === index ? { ...it, generationModel: value } : it);
                     setSettings({ ...settings, fallbacks: list });
-                  }} />
-                </label>
+                  }}
+                />
               </div>
             )) : null}
           </div>

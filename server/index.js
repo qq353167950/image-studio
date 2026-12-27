@@ -324,32 +324,44 @@ app.put('/api/admin/settings', requireAuth, requireAdmin, async (req, res) => {
 });
 
 app.post('/api/settings/models', requireAuth, async (req, res) => {
-  const { providerId, mode } = req.body ?? {};
+  // fallbackIndex 存在时表示要获取某个备用供应商的模型列表，用该备用的 baseUrl / apiKey。
+  const { providerId, mode, fallbackIndex } = req.body ?? {};
   const provider = providerId ? providers.find((item) => item.id === providerId) : providers[0];
 
   if (!provider) return res.status(400).json({ error: '当前没有可用模型配置。' });
 
+  // 错误文案里的前缀：备用供应商 / Grok / GPT（catch 里也要用，所以提到 try 之外）。
+  const label = Number.isInteger(fallbackIndex) && fallbackIndex >= 0
+    ? '备用供应商'
+    : (provider.id === 'grok' ? 'Grok' : 'GPT');
   try {
     const baseSettings = mode === 'admin' && req.user.role === 'admin' ? adminDefaultSettings() : userOwnSettings(req.user);
     const settings = mergeDraftSettings(baseSettings, req.body?.settings);
-    const apiKey = provider.id === 'grok' ? settings.grokApiKey : settings.apiKey;
-    const baseUrl = provider.id === 'grok' ? resolvedValue(settings.grokBaseUrl, '', '') : resolvedValue(settings.baseUrl, '', '');
+    let fallback = null;
+    if (Number.isInteger(fallbackIndex) && fallbackIndex >= 0) {
+      fallback = Array.isArray(settings.fallbacks) ? settings.fallbacks[fallbackIndex] : null;
+      if (!fallback) return res.status(400).json({ error: '备用供应商不存在，请重新添加。' });
+    }
+    const apiKey = fallback ? fallback.apiKey : (provider.id === 'grok' ? settings.grokApiKey : settings.apiKey);
+    const baseUrl = fallback
+      ? resolvedValue(fallback.baseUrl, '', '')
+      : (provider.id === 'grok' ? resolvedValue(settings.grokBaseUrl, '', '') : resolvedValue(settings.baseUrl, '', ''));
 
     if (!baseUrl) {
-      return res.status(400).json({ error: `请先填写 ${provider.id === 'grok' ? 'Grok' : 'GPT'} Base URL。` });
+      return res.status(400).json({ error: `请先填写 ${label} Base URL。` });
     }
 
     if (!/^https?:\/\//.test(baseUrl)) {
-      return res.status(400).json({ error: `${provider.id === 'grok' ? 'Grok' : 'GPT'} Base URL 必须以 http:// 或 https:// 开头。` });
+      return res.status(400).json({ error: `${label} Base URL 必须以 http:// 或 https:// 开头。` });
     }
 
     const endpointError = await assertPublicEndpoint(baseUrl);
     if (endpointError) {
-      return res.status(400).json({ error: `${provider.id === 'grok' ? 'Grok' : 'GPT'} ${endpointError}` });
+      return res.status(400).json({ error: `${label} ${endpointError}` });
     }
 
     if (!apiKey) {
-      return res.status(400).json({ error: `请先填写 ${provider.id === 'grok' ? 'Grok' : 'GPT'} API Key。` });
+      return res.status(400).json({ error: `请先填写 ${label} API Key。` });
     }
 
     const response = await fetch(routeFromBaseUrl(baseUrl, '/v1/models'), {
@@ -363,8 +375,8 @@ app.post('/api/settings/models', requireAuth, async (req, res) => {
     });
     const bodyText = await response.text();
     const body = parseJsonBody(bodyText);
-    if (response.status === 401 || response.status === 403) throw userFacingError(`${provider.id === 'grok' ? 'Grok' : 'GPT'} API Key 无效或权限不足。`);
-    if (response.status === 404) throw userFacingError(`${provider.id === 'grok' ? 'Grok' : 'GPT'} Base URL 无法访问 /v1/models，请检查接口地址。`);
+    if (response.status === 401 || response.status === 403) throw userFacingError(`${label} API Key 无效或权限不足。`);
+    if (response.status === 404) throw userFacingError(`${label} Base URL 无法访问 /v1/models，请检查接口地址。`);
     if (!response.ok) throw userFacingError(`模型列表获取失败，接口返回 HTTP ${response.status}。`);
 
     const models = Array.isArray(body.data) ? body.data.map((item) => item.id).filter(Boolean) : [];
@@ -376,7 +388,7 @@ app.post('/api/settings/models', requireAuth, async (req, res) => {
     }
     // 上游原文仅写入服务端日志，不回显给调用方（可能含内部主机、请求 ID 或凭据片段）。
     console.error('[settings/models] 上游模型列表请求失败：', error?.message || error);
-    res.status(400).json({ error: `${provider.id === 'grok' ? 'Grok' : 'GPT'} 模型列表获取失败，请检查接口地址与密钥后重试。` });
+    res.status(400).json({ error: `${label} 模型列表获取失败，请检查接口地址与密钥后重试。` });
   }
 });
 
